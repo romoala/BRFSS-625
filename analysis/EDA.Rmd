@@ -18,7 +18,12 @@ library(haven)
 library(dplyr)
 library(tidyr)
 library(ggplot2)
+library(survey)
+library(here)
 library(knitr)
+library(tableone)
+library(forcats)
+options(knitr.kable.NA = "")   # show NA as blank in tables
 ```
 
 **Logic of this document.** (1) Read the 2025 BRFSS file and keep the
@@ -27,14 +32,16 @@ mental-health, social-support, covariate and survey-design variables.
 (3) Quantify missingness and work out *why* the two SDOH-module variables are
 ~70% missing. (4) Describe each variable (numeric and categorical).
 (5) Look at unweighted cross-tabs of poor mental health days by each factor.
-(6) Re-estimate the key associations with the survey weights and design,
-restricted to the states that asked the SDOH module. Sections 1-5 describe
-the *sample*; only Section 6 gives estimates that describe the *population*.
+(6) Compare respondents with and without missing values (SDOH items, income,
+sleep) using weighted standardized mean differences. (7) Re-estimate the key
+associations with the survey weights and design, restricted to the states
+that asked the SDOH module. Sections 1-7 describe the *sample*; Sections 8-9
+use the survey weights to describe the *population* of the 14 states.
 
 # Read Data
 
 ```{r read}
-brfss <- read_xpt("LLCP2025.XPT")
+brfss <- read_xpt(here("data", "LLCP2025.XPT"))
 dim(brfss)
 ```
 
@@ -47,7 +54,7 @@ vars <- c(
   # outcome and mental health
   "MENTHLTH", "_MENT14D", "ADDEPEV3",
   # demographics and socioeconomic status
-  "_AGE80", "SEXVAR", "MARITAL", "INCOME3", "EMPLOY1",
+  "_AGE80", "SEXVAR", "MARITAL", "INCOME3", "EMPLOY1", "_RACEGR3", "_EDUCAG",
   # health behaviours / physical health
   "SLEPTIM1", "EXERANY2", "PHYSHLTH",
   # SDOH module: loneliness and emotional support
@@ -94,6 +101,8 @@ clean <- raw %>%
     MARITAL    = keep_valid(MARITAL, 1:6),
     INCOME3    = keep_valid(INCOME3, 1:11),
     EMPLOY1    = keep_valid(EMPLOY1, 1:8),
+    `_RACEGR3` = keep_valid(`_RACEGR3`, 1:5),
+    `_EDUCAG`  = keep_valid(`_EDUCAG`, 1:4),
     SLEPTIM1   = keep_valid(SLEPTIM1, 1:24),
     EXERANY2   = keep_valid(EXERANY2, 1:2),
     PHYSHLTH   = clean_days(PHYSHLTH),
@@ -254,6 +263,12 @@ eda <- clean %>%
                     labels = c("<$10k", "$10-15k", "$15-20k", "$20-25k",
                                "$25-35k", "$35-50k", "$50-75k", "$75-100k",
                                "$100-150k", "$150-200k", "$200k+", "Missing")),
+    race = factor(`_RACEGR3`, levels = 1:5,
+                  labels = c("White NH", "Black NH", "Other NH", "Multiracial NH",
+                             "Hispanic")),
+    education = factor(`_EDUCAG`, levels = 1:4,
+                       labels = c("< High school", "High school", "Some college",
+                                  "College graduate")),
     employment = factor(EMPLOY1, levels = 1:8,
                         labels = c("Employed", "Self-employed", "Unemployed >=1yr",
                                    "Unemployed <1yr", "Homemaker", "Student",
@@ -425,6 +440,220 @@ strongest gradients are for **loneliness** (from Never to Always) and
 little better than "Rarely", which is worth checking jointly with loneliness.
 These plots are unweighted and mix states with and without the SDOH module, so
 the next section re-estimates them properly.
+
+# Missing vs. Non-Missing Respondents
+
+Before any modelling we ask: **are the people with missing values different
+from the people without them?** If they are, a complete-case analysis can be
+biased, and the variables that differ should be in the model (or in an
+imputation model). All comparisons are restricted to the 14 SDOH states (the
+analysis population) and use the survey weight `_LLCPWT`.
+
+The yardstick is the **standardized mean difference (SMD)**, not a p-value:
+with tens of thousands of respondents almost every difference is
+"significant". SMD = difference in (weighted) means divided by the pooled SD;
+for a categorical variable we use the multivariate SMD of Yang and Dalton
+(2012), the same one reported by `tableone`. A common rule of thumb is
+|SMD| < 0.1 = negligible, 0.1-0.2 = small, > 0.2 = meaningful.
+
+```{r smd-functions}
+# weighted mean and variance
+w_mean <- function(x, w) sum(w * x) / sum(w)
+w_var  <- function(x, w) sum(w * (x - w_mean(x, w))^2) / sum(w)
+
+# weighted level proportions of a factor
+w_props <- function(x, w) {
+  p <- tapply(w, x, sum)
+  p[is.na(p)] <- 0
+  p / sum(p)
+}
+
+# Yang & Dalton (2012) multivariate SMD for a categorical variable
+smd_cat <- function(p1, p0) {
+  if (length(p1) < 2) return(NA_real_)
+  t1 <- p1[-1]; t0 <- p0[-1]
+  S  <- (diag(t1, length(t1)) - outer(t1, t1) +
+         diag(t0, length(t0)) - outer(t0, t0)) / 2
+  d  <- t1 - t0
+  sqrt(max(0, as.numeric(t(d) %*% MASS::ginv(S) %*% d)))
+}
+
+# Table: weighted mean (SD) or % for each variable, by missing group, with SMD.
+# `missing` is a logical vector (TRUE = value missing); rows outside `domain` are dropped.
+missing_table <- function(data, missing, domain, num_vars, cat_vars) {
+  d <- data[domain, ]; g <- missing[domain]
+  out <- list()
+  for (v in num_vars) {
+    x <- d[[v]]; ok <- !is.na(x)
+    a <- ok & !g; b <- ok & g
+    m0 <- w_mean(x[a], d$weight[a]); s0 <- sqrt(w_var(x[a], d$weight[a]))
+    m1 <- w_mean(x[b], d$weight[b]); s1 <- sqrt(w_var(x[b], d$weight[b]))
+    out[[v]] <- tibble(variable = v, level = "mean (SD)",
+                       observed = sprintf("%.1f (%.1f)", m0, s0),
+                       missing  = sprintf("%.1f (%.1f)", m1, s1),
+                       SMD = (m1 - m0) / sqrt((s0^2 + s1^2) / 2))
+  }
+  for (v in cat_vars) {
+    x <- droplevels(d[[v]]); ok <- !is.na(x)
+    p0 <- w_props(x[ok & !g], d$weight[ok & !g])
+    p1 <- w_props(x[ok & g],  d$weight[ok & g])
+    out[[v]] <- tibble(variable = c(v, rep("", length(p0) - 1)),
+                       level = names(p0),
+                       observed = sprintf("%.1f%%", 100 * p0),
+                       missing  = sprintf("%.1f%%", 100 * p1),
+                       SMD = c(smd_cat(p1, p0), rep(NA, length(p0) - 1)))
+  }
+  bind_rows(out)
+}
+
+num_vars <- c("mental_days", "physical_days", "age", "sleep_hours")
+cat_vars <- c("mental_group", "depression", "sex", "age_group", "race",
+              "education", "income", "employment", "marital",
+              "sleep_group", "exercise")
+
+in_sdoh <- eda$sdoh_state
+group_n <- function(miss) {
+  c(observed = sum(in_sdoh & !miss), missing = sum(in_sdoh & miss))
+}
+```
+
+## Loneliness / support missing vs answered
+
+"Missing" = SDLONELY or EMTSUPRT not answered (interview ended before the
+module, or don't know/refused). In the 14 states the module was asked of
+everyone, so this is the only way to be missing here.
+
+```{r miss-sdoh}
+miss_sdoh <- is.na(eda$lonely) | is.na(eda$support)
+group_n(miss_sdoh)
+tab_sdoh <- missing_table(eda, miss_sdoh, in_sdoh, num_vars, cat_vars)
+kable(tab_sdoh, digits = 2,
+      col.names = c("Variable", "Level", "Answered", "Missing", "SMD"),
+      caption = "SDOH items answered vs missing (weighted, 14 states)")
+```
+
+About 16% of respondents in the 14 states
+(`r group_n(miss_sdoh)[2]` people) did not answer the module. They are clearly
+**younger** (mean age 45 vs 50; 26% vs 18% aged 18-29, SMD about 0.27), more often
+**never married** (32% vs 23%) and students, and much more often **did not
+report income** (31% vs 17%, the largest SMD, 0.33): people who skip one item
+tend to skip others or end the interview early. Their **mental-health
+profile, however, is almost the same**: 5.6 vs 5.0 poor mental health days
+(SMD 0.06), 17.7% vs 16.4% with 14+ days, and similar depression, sleep and
+exercise. So missingness of the exposures depends mainly on demographics we
+observe, not strongly on the outcome. This supports a missing-at-random
+assumption *given age, marital status, employment and income*. These variables
+must be in the model, and the complete-case bias in the prevalence of
+distress should be small (break-offs have slightly more distress, so the
+complete-case prevalence may be a little low).
+
+## Income missing vs reported
+
+"Missing" = INCOME3 don't know, refused or blank.
+
+```{r miss-income}
+miss_income <- eda$income == "Missing"
+group_n(miss_income)
+tab_income <- missing_table(eda, miss_income, in_sdoh, num_vars,
+                            setdiff(cat_vars, "income"))
+kable(tab_income, digits = 2,
+      col.names = c("Variable", "Level", "Reported", "Missing", "SMD"),
+      caption = "Income reported vs missing (weighted, 14 states)")
+```
+
+Income is missing for `r group_n(miss_income)[2]`
+respondents (19%). This group is **not** a random subset: they have less
+education (15% vs 9% without high school; SMD 0.28), are less often employed
+(35% vs 49%; SMD 0.34) and more often homemakers or retired, more often
+female, Hispanic, never married or widowed, and over-represented at both ends
+of the age range (18-29 and 70+). Surprisingly, they report **less** mental
+distress (64% vs 56% with 0 days; SMD 0.17) and less depression. A plausible
+reading is a reporting style: respondents who decline sensitive questions may
+also under-report distress. Because "Missing" is informative and is related
+to both SES and the outcome, dropping it would bias the sample toward
+higher-SES respondents. Keeping "Missing" as its own income level (main
+analysis) is reasonable; multiple imputation using education, employment,
+age and race is the sensitivity analysis.
+
+## Sleep missing vs reported
+
+```{r miss-sleep}
+miss_sleep <- is.na(eda$sleep_hours)
+group_n(miss_sleep)
+tab_sleep <- missing_table(eda, miss_sleep, in_sdoh,
+                           setdiff(num_vars, "sleep_hours"),
+                           setdiff(cat_vars, "sleep_group"))
+kable(tab_sleep, digits = 2,
+      col.names = c("Variable", "Level", "Reported", "Missing", "SMD"),
+      caption = "Sleep reported vs missing (weighted, 14 states)")
+```
+
+```{r miss-sleep-state}
+# Sleep missingness by state and by interview completion
+eda %>% filter(sdoh_state) %>%
+  group_by(state = state_names[as.character(state)]) %>%
+  summarise(n = n(), sleep_missing_pct = round(100 * mean(is.na(sleep_hours)), 1)) %>%
+  arrange(desc(sleep_missing_pct)) %>% head(5) %>%
+  kable(caption = "States with the most missing sleep data")
+eda %>% filter(sdoh_state) %>%
+  group_by(partial_interview) %>%
+  summarise(sleep_missing_pct = round(100 * mean(is.na(sleep_hours)), 1)) %>%
+  kable(caption = "Sleep missing by partial interview (1 = interview ended early)")
+```
+
+Sleep is missing for `r group_n(miss_sleep)[2]` respondents (9%). The
+outcome and health variables are balanced (mental days 5.2 vs 5.2, SMD below
+0.1), but **race** (Black NH 25% vs 10%; SMD 0.41) and income missing (35% vs
+18%) differ a lot. The two tables above explain why: **Georgia has about half of
+its sleep data missing**, far more than any other state (all others are 3-7%),
+and Georgia has a large Black population. The rest comes from partial
+interviews (29% missing vs 5% for completed interviews). So sleep missingness
+is mostly a state-level data-collection issue, not a respondent
+characteristic linked to mental health. Complete-case analysis for sleep is
+acceptable, but report it, and check that results hold with Georgia excluded
+or with sleep imputed.
+
+## Summary plot of the SMDs
+
+```{r smd-plot, fig.height = 4.5}
+smd_all <- bind_rows(
+  tab_sdoh   %>% mutate(comparison = "Loneliness/support missing"),
+  tab_income %>% mutate(comparison = "Income missing"),
+  tab_sleep  %>% mutate(comparison = "Sleep missing")
+) %>%
+  filter(!is.na(SMD)) %>%
+  mutate(comparison = factor(comparison, c("Loneliness/support missing",
+                                           "Income missing", "Sleep missing")))
+
+ggplot(smd_all, aes(abs(SMD), reorder(variable, abs(SMD)), colour = comparison)) +
+  annotate("rect", xmin = 0, xmax = 0.1, ymin = -Inf, ymax = Inf,
+           fill = "grey92") +
+  geom_vline(xintercept = c(0.1, 0.2), linetype = c(2, 3), colour = "grey50") +
+  geom_point(size = 2.3, position = position_dodge(width = 0.5)) +
+  scale_colour_manual(values = c("#D73027", "steelblue", "#FDAE61")) +
+  labs(x = "|Standardized mean difference| (missing vs observed)", y = NULL,
+       colour = NULL,
+       title = "Who is missing? Balance of missing vs observed respondents",
+       subtitle = "Grey band: |SMD| < 0.1 (negligible); dotted line: 0.2") +
+  theme_minimal() +
+  theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+The plot puts the three comparisons side by side. For all three the
+mental-health variables (`mental_days`, `mental_group`, `depression`,
+`physical_days`) sit in or near the negligible band, so **missingness is not
+strongly tied to the outcome**. The imbalances are in demographics and SES:
+age and marital status for the SDOH items; education, employment and age for
+income; race (through Georgia) for sleep; and income-missing itself, which
+overlaps with every other kind of missingness. Practical consequences for the
+analysis:
+
+1. Adjust for age, sex, race, education, employment, marital status and
+   income (with a "Missing" level) in every model.
+2. Treat the SDOH items as missing at random given these covariates; state
+   the break-off mechanism as a limitation.
+3. Run sensitivity analyses: multiple imputation of income and sleep, and
+   excluding Georgia.
 
 # Survey-Weighted Prevalence in the SDOH States
 
@@ -621,8 +850,13 @@ clear:
    (n about 76,000; about 64,000 answered both items). Results generalise to these
    states, not to the U.S.
 3. **Missing data**: SDOH items are missing by design (state choice) plus
-   break-offs; income keeps a "Missing" level; sleep and other covariates use
-   complete cases (multiple imputation as a sensitivity analysis).
+   break-offs. Respondents with missing SDOH items, income or sleep differ
+   from the rest mainly in demographics/SES (|SMD| up to 0.3-0.4), not in
+   mental health (|SMD| < 0.1 for mental days), which supports a
+   missing-at-random assumption given covariates. Income keeps a "Missing"
+   level; sleep and other covariates use complete cases (Georgia is missing
+   half its sleep data); multiple imputation and excluding Georgia are
+   sensitivity analyses.
 4. **Main analysis**: survey-weighted logistic regression of FMD on loneliness
    and support (plus their interaction), adjusted for age, sex, marital
    status, income, employment, sleep and exercise, using the design on the full
