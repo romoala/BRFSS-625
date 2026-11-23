@@ -1,0 +1,631 @@
+---
+title: "BRFSS 2025 - Mental Health EDA"
+subtitle: "Loneliness, emotional support and frequent mental distress"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 6.5
+    fig_height: 4
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "85%")
+library(haven)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+```
+
+**Logic of this document.** (1) Read the 2025 BRFSS file and keep the
+mental-health, social-support, covariate and survey-design variables.
+(2) Recode the BRFSS special codes (7/9, 77/99, 88) following the codebook.
+(3) Quantify missingness and work out *why* the two SDOH-module variables are
+~70% missing. (4) Describe each variable (numeric and categorical).
+(5) Look at unweighted cross-tabs of poor mental health days by each factor.
+(6) Re-estimate the key associations with the survey weights and design,
+restricted to the states that asked the SDOH module. Sections 1-5 describe
+the *sample*; only Section 6 gives estimates that describe the *population*.
+
+# Read Data
+
+```{r read}
+brfss <- read_xpt("LLCP2025.XPT")
+dim(brfss)
+```
+
+The 2025 public file has 356,158 respondents and 283 variables. California and
+the Virgin Islands did not collect data in 2025, and Mississippi and Nevada were
+excluded by CDC, so 50 states/territories remain.
+
+```{r select}
+vars <- c(
+  # outcome and mental health
+  "MENTHLTH", "_MENT14D", "ADDEPEV3",
+  # demographics and socioeconomic status
+  "_AGE80", "SEXVAR", "MARITAL", "INCOME3", "EMPLOY1",
+  # health behaviours / physical health
+  "SLEPTIM1", "EXERANY2", "PHYSHLTH",
+  # SDOH module: loneliness and emotional support
+  "SDLONELY", "EMTSUPRT",
+  # survey design + interview metadata (needed for weighted estimates)
+  "_STATE", "_STSTR", "_PSU", "_LLCPWT", "DISPCODE", "QSTVER"
+)
+design_vars <- c("_STATE", "_STSTR", "_PSU", "_LLCPWT", "DISPCODE", "QSTVER")
+
+raw <- brfss %>%
+  select(all_of(vars)) %>%
+  mutate(across(everything(), as.numeric))
+
+rm(brfss); invisible(gc())   # the full file uses ~800 MB of memory
+```
+
+We keep 13 analysis variables plus 6 design/metadata variables. `_STATE`,
+`_STSTR` (strata), `_PSU` (primary sampling unit) and `_LLCPWT` (final
+raking weight) are required for any population estimate; `DISPCODE`
+(complete vs partial interview) and `QSTVER` (questionnaire version) are
+needed to explain the SDOH missingness below.
+
+# Clean Data
+
+```{r clean}
+# Set every value outside the valid range to NA
+keep_valid <- function(x, valid) {
+  replace(x, !(x %in% valid), NA_real_)
+}
+
+# "Number of days" items: 88 = none -> 0, then keep 0-30
+clean_days <- function(x) {
+  x[x == 88] <- 0
+  keep_valid(x, 0:30)
+}
+
+clean <- raw %>%
+  mutate(
+    MENTHLTH   = clean_days(MENTHLTH),
+    `_MENT14D` = keep_valid(`_MENT14D`, 1:3),
+    ADDEPEV3   = keep_valid(ADDEPEV3, 1:2),
+    `_AGE80`   = keep_valid(`_AGE80`, 18:80),
+    SEXVAR     = keep_valid(SEXVAR, 1:2),
+    MARITAL    = keep_valid(MARITAL, 1:6),
+    INCOME3    = keep_valid(INCOME3, 1:11),
+    EMPLOY1    = keep_valid(EMPLOY1, 1:8),
+    SLEPTIM1   = keep_valid(SLEPTIM1, 1:24),
+    EXERANY2   = keep_valid(EXERANY2, 1:2),
+    PHYSHLTH   = clean_days(PHYSHLTH),
+    SDLONELY   = keep_valid(SDLONELY, 1:5),
+    EMTSUPRT   = keep_valid(EMTSUPRT, 1:5)
+    # design variables are left unchanged
+  )
+
+# sanity checks against the codebook
+stopifnot(nrow(clean) == 356158,
+          sum(clean$`_MENT14D` == 3, na.rm = TRUE) == 50212,
+          sum(clean$ADDEPEV3 == 1, na.rm = TRUE) == 74716)
+```
+
+`keep_valid()` turns "don't know" (7/77), "refused" (9/99) and BLANK into
+`NA`; `clean_days()` first turns 88 ("none") into 0 days. The `stopifnot()`
+checks reproduce the codebook frequencies (e.g. 50,212 respondents with 14+
+poor mental health days and 74,716 ever told they had depression), so the
+recoding matches CDC's.
+
+# Missing Data
+
+```{r missing}
+analysis_vars <- setdiff(vars, design_vars)
+
+missing_summary <- tibble(
+  variable = analysis_vars,
+  original_NA = colSums(is.na(raw[analysis_vars])),
+  invalid_or_unknown = colSums(is.na(clean[analysis_vars])) -
+    colSums(is.na(raw[analysis_vars])),
+  total_missing = colSums(is.na(clean[analysis_vars])),
+  missing_pct = round(colMeans(is.na(clean[analysis_vars])) * 100, 2),
+  valid_n = colSums(!is.na(clean[analysis_vars]))
+) %>%
+  arrange(desc(missing_pct))
+
+kable(missing_summary, caption = "Missing and invalid values by variable")
+```
+
+```{r missing-plot, fig.height = 3.5}
+ggplot(
+  missing_summary,
+  aes(x = reorder(variable, missing_pct), y = missing_pct)
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0(missing_pct, "%")), hjust = -0.1, size = 3) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.02))) +
+  labs(x = NULL, y = "Missing / invalid (%)") +
+  theme_minimal()
+```
+
+Three variables stand out. **EMTSUPRT and SDLONELY (~70%)** are almost
+entirely `original_NA` (BLANK), not refusals: they belong to the optional
+Social Determinants (SDOH) module, which only some states fielded.
+**INCOME3 (20%)** is the opposite: nearly all of its missingness is
+`invalid_or_unknown` (77 = don't know, 99 = refused), a real response pattern
+that is itself related to the outcome, so it should be kept as its own
+category rather than dropped. **SLEPTIM1 (7.7%)** is mostly BLANK, and the
+next chunk shows that this comes from interviews that ended early. All other
+variables are under 2.5% missing.
+
+## Why are SDLONELY and EMTSUPRT missing?
+
+```{r sdoh-reason}
+clean <- clean %>%
+  mutate(sdlonely_raw = raw$SDLONELY,          # raw code: NA = BLANK, 7/9 = DK/refused
+         qst_version  = QSTVER %% 10)          # 0 = single questionnaire, 1-3 = split versions
+
+# A state x questionnaire-version cell "fielded" the module if anyone in it answered
+fielded_tab <- clean %>%
+  group_by(`_STATE`, qst_version) %>%
+  summarise(fielded = any(!is.na(sdlonely_raw)), .groups = "drop")
+
+clean <- clean %>%
+  left_join(fielded_tab, by = c("_STATE", "qst_version")) %>%
+  mutate(sdoh_reason = case_when(
+    !fielded                   ~ "1 Module not asked in state/version",
+    is.na(sdlonely_raw)        ~ "2 Asked, but interview ended before it",
+    sdlonely_raw %in% c(7, 9)  ~ "3 Don't know / refused",
+    TRUE                       ~ "4 Answered"))
+
+kable(count(clean, sdoh_reason) %>% mutate(pct = round(100 * n / sum(n), 1)),
+      caption = "Reason SDLONELY is missing")
+
+# Are the "interview ended" cases partial interviews (DISPCODE 1200)?
+kable(clean %>% filter(fielded) %>%
+        count(blank = is.na(sdlonely_raw), partial_interview = DISPCODE == 1200) %>%
+        pivot_wider(names_from = partial_interview, values_from = n,
+                    names_prefix = "partial_"),
+      caption = "Module states: BLANK SDLONELY vs partial interview")
+```
+
+```{r sdoh-states}
+state_names <- c(`10` = "Delaware", `13` = "Georgia", `15` = "Hawaii",
+                 `19` = "Iowa", `20` = "Kansas", `23` = "Maine",
+                 `25` = "Massachusetts", `29` = "Missouri", `31` = "Nebraska",
+                 `35` = "New Mexico", `38` = "North Dakota", `42` = "Pennsylvania",
+                 `47` = "Tennessee", `49` = "Utah", `54` = "West Virginia",
+                 `55` = "Wisconsin", `56` = "Wyoming", `66` = "Guam",
+                 `72` = "Puerto Rico")
+
+state_tab <- fielded_tab %>%
+  group_by(`_STATE`) %>%
+  summarise(any_version = any(fielded), all_versions = all(fielded), .groups = "drop") %>%
+  filter(any_version) %>%
+  mutate(state = state_names[as.character(`_STATE`)],
+         design = ifelse(all_versions, "Whole state sample", "Split version only"))
+
+kable(state_tab %>% group_by(design) %>%
+        summarise(n_states = n(), states = paste(sort(state), collapse = ", ")),
+      caption = "States that fielded the SDOH module")
+
+sdoh_states <- state_tab$`_STATE`[state_tab$all_versions]
+```
+
+Of the ~70% missing, about 65 points are **missing by design** (the state, or
+the state's questionnaire version, did not include the module). About 4.5
+points are respondents in module states whose interview **ended before the
+module** (almost all are `DISPCODE = 1200`, partial interviews), and only
+0.1% refused. Nineteen states fielded the module. In 14 it was on the single
+questionnaire, i.e. asked of the whole state sample, so the standard weight
+`_LLCPWT` applies. In Kansas, Maine, Massachusetts, Nebraska and Utah it was
+only on split versions 1-2; those respondents would need CDC's
+version-specific weights, so **the analysis population is the 14
+whole-sample states**. Because missingness is by design, this does not bias
+estimates for those 14 states, but results cannot be generalised to the
+whole U.S.
+
+# Recode Variables for EDA
+
+```{r recode}
+eda <- clean %>%
+  transmute(
+    # survey design
+    state = `_STATE`, strata = `_STSTR`, psu = `_PSU`, weight = `_LLCPWT`,
+    sdoh_state = `_STATE` %in% sdoh_states,
+    partial_interview = as.integer(DISPCODE == 1200),
+
+    # outcome
+    mental_days = MENTHLTH,
+    mental_group = factor(`_MENT14D`, levels = 1:3,
+                          labels = c("0 days", "1-13 days", "14-30 days")),
+    fmd = as.integer(`_MENT14D` == 3),      # frequent mental distress (14+ days)
+    depression = factor(ADDEPEV3, levels = 1:2, labels = c("Yes", "No")),
+    depression01 = ifelse(ADDEPEV3 == 1, 1L, 0L),   # 1 = ever told depression
+
+    # demographics
+    age = `_AGE80`,
+    age_group = cut(age, breaks = c(18, 30, 40, 50, 60, 70, Inf), right = FALSE,
+                    labels = c("18-29", "30-39", "40-49", "50-59", "60-69", "70+")),
+    sex = factor(SEXVAR, levels = 1:2, labels = c("Male", "Female")),
+    marital = factor(MARITAL, levels = 1:6,
+                     labels = c("Married", "Divorced", "Widowed", "Separated",
+                                "Never married", "Unmarried couple")),
+    # income: "Missing" (don't know / refused / blank) kept as its own level
+    income = factor(ifelse(is.na(INCOME3), 12, INCOME3), levels = 1:12,
+                    labels = c("<$10k", "$10-15k", "$15-20k", "$20-25k",
+                               "$25-35k", "$35-50k", "$50-75k", "$75-100k",
+                               "$100-150k", "$150-200k", "$200k+", "Missing")),
+    employment = factor(EMPLOY1, levels = 1:8,
+                        labels = c("Employed", "Self-employed", "Unemployed >=1yr",
+                                   "Unemployed <1yr", "Homemaker", "Student",
+                                   "Retired", "Unable to work")),
+
+    # behaviours / physical health
+    sleep_hours = SLEPTIM1,
+    sleep_group = cut(SLEPTIM1, breaks = c(0, 5, 6, 8, 24),
+                      labels = c("<=5 h", "6 h", "7-8 h", ">=9 h")),
+    exercise = factor(EXERANY2, levels = 1:2, labels = c("Yes", "No")),
+    physical_days = PHYSHLTH,
+
+    # SDOH module
+    lonely = factor(SDLONELY, levels = 1:5,
+                    labels = c("Always", "Usually", "Sometimes", "Rarely", "Never")),
+    support = factor(EMTSUPRT, levels = 1:5,
+                     labels = c("Always", "Usually", "Sometimes", "Rarely", "Never"))
+  )
+```
+
+Changes from the earlier version: `fmd` (0/1 for 14+ days) is the main
+outcome; `depression01` is a 0/1 version of ADDEPEV3 for computing
+prevalences; `sleep_group` follows the CDC cut-off (7-8 h recommended, under 7 h
+"short sleep"); income keeps **"Missing" as a level** instead of dropping
+20% of the sample; the design variables and an `sdoh_state` flag are carried
+along.
+
+# Numeric Variables
+
+```{r numeric}
+numeric_long <- eda %>%
+  select(mental_days, age, sleep_hours, physical_days) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value")
+
+numeric_summary <- numeric_long %>%
+  group_by(variable) %>%
+  summarise(
+    valid_n = sum(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    Q1 = quantile(value, 0.25, na.rm = TRUE),
+    Q3 = quantile(value, 0.75, na.rm = TRUE),
+    min = min(value, na.rm = TRUE),
+    max = max(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(numeric_summary, digits = 2, caption = "Numeric variables (unweighted)")
+```
+
+```{r numeric-plot, fig.height = 4.5}
+ggplot(filter(numeric_long, !is.na(value)), aes(x = value)) +
+  geom_histogram(binwidth = 1, boundary = -0.5, fill = "steelblue", color = "white") +
+  facet_wrap(~ variable, scales = "free", ncol = 2) +
+  labs(x = NULL, y = "Number of respondents") +
+  theme_minimal()
+```
+
+`mental_days` and `physical_days` are extremely right-skewed: the median is
+0, the mean about 4.5 days, and there are spikes at 0, at multiples of 5
+(recall heaping) and at 30. A linear model of the raw day count would fit
+badly, which supports using the CDC binary indicator (14+ days = frequent
+mental distress) as the outcome. Sleep is centred on 7 hours with a few
+implausible values up to 24 h. Age is top-coded at 80 and the sample is older
+than the U.S. adult population (median 59), one reason the weights are
+needed.
+
+# Categorical Variables
+
+```{r cat-fun}
+plot_distribution <- function(data, variable) {
+  tab <- data %>%
+    transmute(category = .data[[variable]]) %>%
+    count(category, .drop = FALSE) %>%
+    mutate(
+      category = if_else(is.na(category), "Missing", as.character(category)),
+      category = factor(category, levels = unique(category)),
+      pct = 100 * n / sum(n)
+    )
+
+  ggplot(tab, aes(category, pct)) +
+    geom_col(fill = "steelblue") +
+    geom_text(aes(label = sprintf("%.1f%%", pct)), hjust = -0.1, size = 2.8) +
+    coord_flip() +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    labs(title = variable, x = NULL, y = "Percentage of all respondents") +
+    theme_minimal()
+}
+
+cat_vars <- c(
+  "mental_group", "depression", "sex", "age_group",
+  "marital", "income", "employment", "sleep_group", "exercise",
+  "lonely", "support"
+)
+```
+
+```{r cat-plots, fig.height = 2.6, fig.width = 6, out.width = "70%"}
+for (v in cat_vars) {
+  print(plot_distribution(eda, v))
+}
+```
+
+In the raw sample, `r round(100*mean(eda$mental_group == "14-30 days", na.rm=TRUE), 1)`%
+report 14+ poor mental health days and `r round(100*mean(eda$depression == "Yes", na.rm=TRUE), 1)`%
+have ever been told they have a depressive disorder. Women (53%) and adults
+70+ (30%) are over-represented relative to the population. Income "Missing"
+(20%) is larger than any single income bracket, so dropping it would discard a
+fifth of the data. About 31% sleep less than 7 hours. For `lonely` and
+`support` the percentages are out of *all* respondents, so the 70% "Missing"
+bar dominates; Section 6 shows them among the respondents who were actually
+asked.
+
+# Mental Health by Each Factor (unweighted)
+
+```{r mental-by-fun}
+plot_mental_by <- function(data, variable) {
+  tab <- data %>%
+    transmute(group = .data[[variable]], mental_group) %>%
+    filter(!is.na(group), !is.na(mental_group)) %>%
+    count(group, mental_group, .drop = FALSE) %>%
+    group_by(group) %>%
+    mutate(group_n = sum(n), proportion = n / group_n) %>%
+    ungroup()
+
+  ggplot(tab, aes(group, proportion, fill = mental_group)) +
+    geom_col() +
+    coord_flip() +
+    scale_y_continuous(labels = scales::label_percent()) +
+    scale_fill_manual(values = c("0 days" = "#74ADD1", "1-13 days" = "#FEE090",
+                                 "14-30 days" = "#D73027")) +
+    labs(title = paste("Mental health by", variable), x = NULL,
+         y = "Within-group percentage", fill = "Poor mental health") +
+    theme_minimal()
+}
+
+compare_vars <- c(
+  "age_group", "sex", "marital", "income", "employment",
+  "sleep_group", "exercise", "depression", "lonely", "support"
+)
+```
+
+```{r mental-by-plots, fig.height = 2.8, fig.width = 6.5, out.width = "80%"}
+for (v in compare_vars) {
+  print(plot_mental_by(eda, v))
+}
+```
+
+```{r mental-by-table}
+# The 14+ days share by group, as one table
+fmd_unweighted <- bind_rows(lapply(compare_vars, function(v) {
+  eda %>% filter(!is.na(.data[[v]]), !is.na(fmd)) %>%
+    group_by(level = as.character(.data[[v]])) %>%
+    summarise(n = n(), fmd_pct = round(100 * mean(fmd), 1), .groups = "drop") %>%
+    mutate(variable = v, .before = 1)
+}))
+kable(fmd_unweighted %>% group_by(variable) %>%
+        summarise(lowest = level[which.min(fmd_pct)], low_pct = min(fmd_pct),
+                  highest = level[which.max(fmd_pct)], high_pct = max(fmd_pct)),
+      caption = "Lowest and highest unweighted 14+ day share within each factor")
+```
+
+The share with 14+ poor mental health days falls steadily with age and income,
+is higher in women, and is highest among people unable to work, people with a
+depression diagnosis, and people who sleep 5 hours or less. Sleep shows a
+U-shape (both short and long sleepers are worse off than 7-8 h). The
+strongest gradients are for **loneliness** (from Never to Always) and
+**emotional support** (from Always to Rarely); "Never" gets support is a
+little better than "Rarely", which is worth checking jointly with loneliness.
+These plots are unweighted and mix states with and without the SDOH module, so
+the next section re-estimates them properly.
+
+# Survey-Weighted Prevalence in the SDOH States
+
+## Fast design-based estimator
+
+BRFSS is a stratified (`_STSTR`) cluster (`_PSU`) sample with raking weights
+(`_LLCPWT`). In 2025 every respondent is its own PSU (356,158 PSUs in 2,090
+strata). On this file `survey::svymean()` takes several minutes for one
+estimate, so the functions below compute the same Taylor-linearisation
+estimate (ratio mean, with-replacement PSU variance, single-PSU strata
+centred at the grand mean like `survey.lonely.psu = "adjust"`) with
+vectorised `rowsum()`. Subgroups are handled as **domains**: the design is
+built on the full file and observations outside the subgroup get weight 0
+but stay in the variance calculation. This is what `subset()` on a
+`svydesign` object does.
+
+```{r svy-fast}
+make_design <- function(data, weight = "weight", strata = "strata", psu = "psu") {
+  psu_key <- paste(data[[strata]], data[[psu]], sep = "_")
+  psu_id  <- match(psu_key, unique(psu_key))
+  str_psu <- data[[strata]][!duplicated(psu_id)][order(unique(psu_id))]
+  str_f   <- factor(str_psu)
+  list(data = data, w = data[[weight]], psu_id = psu_id, str_f = str_f,
+       n_h = tabulate(str_f)[as.integer(str_f)], P = max(psu_id))
+}
+
+lin_var <- function(z, des) {
+  zp     <- rowsum(z, des$psu_id, reorder = TRUE)[, 1]          # PSU totals
+  zbar_h <- rowsum(zp, des$str_f, reorder = TRUE)[, 1] / tabulate(des$str_f)
+  single <- des$n_h == 1
+  dev <- ifelse(single, zp - sum(zp) / des$P, zp - zbar_h[as.integer(des$str_f)])
+  fac <- ifelse(single, 1, des$n_h / (des$n_h - 1))
+  sum(fac * dev^2)
+}
+
+# Weighted mean of y (0/1 -> prevalence) by group, within an optional domain
+svy_mean_by <- function(des, y, by = NULL, domain = NULL) {
+  d  <- des$data
+  yv <- as.numeric(d[[y]])
+  gv <- if (is.null(by)) rep("All", nrow(d)) else d[[by]]
+  ok <- !is.na(yv) & !is.na(gv)
+  if (!is.null(domain)) ok <- ok & domain
+  g  <- if (is.factor(gv)) droplevels(gv[ok]) else factor(gv[ok])
+  y0 <- ifelse(ok, yv, 0)
+  res <- lapply(levels(g), function(lv) {
+    dm <- ok; dm[ok] <- g == lv
+    wd <- ifelse(dm, des$w, 0); sw <- sum(wd)
+    est <- sum(wd * y0) / sw
+    se  <- sqrt(lin_var(wd * (y0 - est) / sw, des))
+    data.frame(level = lv, est = est, se = se,
+               lo = est - 1.96 * se, hi = est + 1.96 * se, n = sum(dm))
+  })
+  res <- do.call(rbind, res)
+  res$level <- factor(res$level, levels = levels(g))
+  cbind(variable = if (is.null(by)) "overall" else by, res)
+}
+```
+
+```{r validate}
+# Check against the survey package on three small states (fast enough for survey)
+library(survey)
+options(survey.lonely.psu = "adjust")
+small <- filter(eda, state %in% c(10, 11, 50))
+ref <- svyby(~fmd, ~sex,
+             subset(svydesign(ids = ~psu, strata = ~strata, weights = ~weight,
+                              nest = TRUE, data = small), !is.na(fmd)), svymean)
+mine <- svy_mean_by(make_design(small), "fmd", "sex")
+kable(data.frame(sex = mine$level, survey_est = ref$fmd, fast_est = mine$est,
+                 survey_se = ref$se, fast_se = mine$se), digits = 6,
+      caption = "Fast estimator vs survey package")
+stopifnot(isTRUE(all.equal(unname(ref$fmd), mine$est)),
+          isTRUE(all.equal(unname(ref$se), mine$se)))
+```
+
+The estimates and standard errors agree with `survey` to machine precision.
+
+## Overall and SDOH-domain prevalence
+
+```{r design}
+des <- make_design(eda)                       # design on the FULL data
+
+# Analysis domain: 14 whole-sample SDOH states, answered both module items
+eda$analysis_domain <- eda$sdoh_state & !is.na(eda$lonely) & !is.na(eda$support)
+
+overall <- bind_rows(
+  svy_mean_by(des, "fmd") %>% mutate(population = "All 50 states/territories"),
+  svy_mean_by(des, "fmd", domain = eda$sdoh_state) %>%
+    mutate(population = "14 SDOH states"),
+  svy_mean_by(des, "fmd", domain = eda$analysis_domain) %>%
+    mutate(population = "14 SDOH states, answered module")
+)
+kable(overall %>% transmute(population, n,
+                            `FMD % (95% CI)` = sprintf("%.1f (%.1f-%.1f)",
+                                                      100 * est, 100 * lo, 100 * hi)),
+      caption = "Weighted prevalence of frequent mental distress")
+```
+
+The weighted prevalence of frequent mental distress is
+`r sprintf("%.1f%%", 100*overall$est[1])` nationally, higher than the
+unweighted 14.4% because the weights up-weight younger adults, who report more
+distress. The 14 SDOH states are close to the national figure. Respondents who
+answered the module have slightly lower FMD than all respondents in those
+states (`r sprintf("%.1f%%", 100*overall$est[3])` vs
+`r sprintf("%.1f%%", 100*overall$est[2])`). The difference is small, but it is
+consistent with people who broke off before the module being somewhat more
+distressed, so the module data are not missing completely at random within
+states; note this as a limitation.
+
+## By loneliness, support and demographics
+
+```{r weighted-by}
+wprev <- function(v) {
+  svy_mean_by(des, "fmd", v, domain = eda$analysis_domain) %>%
+    transmute(variable, level, prev = 100 * est, lo = 100 * lo, hi = 100 * hi, n)
+}
+w_vars <- c(lonely = "Loneliness", support = "Emotional support",
+            sex = "Sex", age_group = "Age", income = "Income",
+            employment = "Employment", sleep_group = "Sleep",
+            exercise = "Exercise", depression = "Depression dx")
+weighted_tab <- bind_rows(lapply(names(w_vars), wprev)) %>%
+  mutate(variable = factor(w_vars[variable], w_vars))
+weighted_tab$level <- factor(weighted_tab$level,
+                             levels = rev(unique(as.character(weighted_tab$level))))
+ref_line <- 100 * overall$est[3]
+
+kable(weighted_tab %>% filter(variable %in% c("Loneliness", "Emotional support")) %>%
+        transmute(variable, level, n,
+                  `FMD % (95% CI)` = sprintf("%.1f (%.1f-%.1f)", prev, lo, hi)),
+      caption = "Weighted FMD prevalence by loneliness and emotional support")
+```
+
+```{r weighted-plot, fig.height = 8, fig.width = 7, out.width = "95%"}
+ggplot(weighted_tab, aes(prev, level)) +
+  geom_vline(xintercept = ref_line, linetype = 2, colour = "grey50") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, colour = "steelblue") +
+  geom_point(colour = "steelblue", size = 1.8) +
+  facet_grid(variable ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  labs(x = "Frequent mental distress, weighted % (95% CI)", y = NULL,
+       title = "Frequent mental distress in the 14 SDOH states",
+       subtitle = "Dashed line = domain average") +
+  theme_minimal() +
+  theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 0),
+        panel.grid.minor = element_blank())
+```
+
+```{r lonely-x-support, fig.height = 3.8}
+eda$lonely_support <- interaction(eda$lonely, eda$support, sep = "|")
+des$data <- eda
+joint <- svy_mean_by(des, "fmd", "lonely_support", domain = eda$analysis_domain) %>%
+  separate(level, c("lonely", "support"), sep = "\\|") %>%
+  mutate(lonely = factor(lonely, levels(eda$lonely)),
+         support = factor(support, levels(eda$support)))
+
+ggplot(joint, aes(support, lonely, fill = 100 * est)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(n >= 50, round(100 * est), "")), size = 3) +
+  scale_fill_gradient(low = "#F7F7F7", high = "#D73027", name = "FMD %") +
+  labs(x = "Gets emotional support", y = "Feels lonely",
+       title = "Weighted FMD % by loneliness x support (blank: n < 50)") +
+  theme_minimal() + theme(panel.grid = element_blank())
+```
+
+After weighting and restricting to the module population, the picture is
+clear:
+
+* **Loneliness** has the steepest gradient of any factor: FMD rises from about
+  `r round(weighted_tab$prev[weighted_tab$variable=="Loneliness" & weighted_tab$level=="Never"])`%
+  among people who are never lonely to about
+  `r round(weighted_tab$prev[weighted_tab$variable=="Loneliness" & weighted_tab$level=="Always"])`%
+  among those always lonely.
+* **Emotional support** shows a strong but non-monotone gradient: FMD is lowest
+  with "Always" support and highest with "Rarely"; "Never" is lower than
+  "Rarely". The heatmap explains this: among people who are *never lonely*,
+  "never getting support" carries little extra risk (they may not need or seek
+  it), whereas among lonely people FMD is high at every support level except
+  "Always". Loneliness and support therefore carry overlapping but distinct
+  information, which argues for modelling both together and testing an
+  interaction.
+* The demographic patterns from Section 5 hold after weighting (younger,
+  female, lower income, unable to work, short sleep, no exercise, depression
+  diagnosis all higher). Income "Missing" sits near the middle of the income
+  gradient, so keeping it as a category loses little and keeps 20% of the
+  sample.
+* Confidence intervals are narrow (n of about 64,000 in the domain), so the
+  differences are not sampling noise. The confounders above (age, sex, income,
+  employment, sleep, depression) differ by loneliness and must be adjusted for
+  in the survey-weighted logistic model.
+
+# Summary and Next Steps
+
+1. **Outcome**: use `fmd` (14+ poor mental health days); the raw day count is
+   zero-inflated and heaped.
+2. **Population**: 14 states that fielded the SDOH module on their whole sample
+   (n about 76,000; about 64,000 answered both items). Results generalise to these
+   states, not to the U.S.
+3. **Missing data**: SDOH items are missing by design (state choice) plus
+   break-offs; income keeps a "Missing" level; sleep and other covariates use
+   complete cases (multiple imputation as a sensitivity analysis).
+4. **Main analysis**: survey-weighted logistic regression of FMD on loneliness
+   and support (plus their interaction), adjusted for age, sex, marital
+   status, income, employment, sleep and exercise, using the design on the full
+   file with a domain subset.
+5. **Computation**: the fast linearisation estimator above (verified against
+   `survey`) makes design-based subgroup estimates on 356k records practical.
