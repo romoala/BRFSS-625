@@ -33,10 +33,17 @@ mental-health, social-support, covariate and survey-design variables.
 ~70% missing. (4) Describe each variable (numeric and categorical).
 (5) Look at unweighted cross-tabs of poor mental health days by each factor.
 (6) Compare respondents with and without missing values (SDOH items, income,
-sleep) using weighted standardized mean differences. (7) Re-estimate the key
-associations with the survey weights and design, restricted to the states
-that asked the SDOH module. Sections 1-7 describe the *sample*; Sections 8-9
-use the survey weights to describe the *population* of the 14 states.
+sleep) using weighted standardized mean differences. (7) Check how much the
+survey weights matter, and re-estimate the key associations with the survey
+weights and design, restricted to the states that asked the SDOH module.
+(8) Prepare for later analysis: covariate imbalance between lonely and
+not-lonely respondents (potential confounding, Section 10), associations among
+the explanatory variables (Section 11), the shape of the age, loneliness,
+support and sleep associations (Section 12), whether the loneliness gradient
+differs by sex, age or income (Section 13), sparse categories (Section 14) and
+differences between states (Section 15). Sections 1-7 describe the *sample*;
+Sections 8-15 use the survey weights to describe the *population* of the 14
+states.
 
 # Read Data
 
@@ -285,7 +292,27 @@ eda <- clean %>%
     lonely = factor(SDLONELY, levels = 1:5,
                     labels = c("Always", "Usually", "Sometimes", "Rarely", "Never")),
     support = factor(EMTSUPRT, levels = 1:5,
-                     labels = c("Always", "Usually", "Sometimes", "Rarely", "Never"))
+                     labels = c("Always", "Usually", "Sometimes", "Rarely", "Never")),
+
+    # --- extra versions used in Sections 10-15 ---
+    lonely_num  = SDLONELY,                 # 1 = Always ... 5 = Never (trend checks)
+    support_num = EMTSUPRT,
+    lonely3  = fct_collapse(lonely, "Always/Usually" = c("Always", "Usually"),
+                            "Rarely/Never" = c("Rarely", "Never")),
+    support3 = fct_collapse(support, "Always/Usually" = c("Always", "Usually"),
+                            "Rarely/Never" = c("Rarely", "Never")),
+    # binary exposure flags (NA if the item was not answered)
+    lonely_any   = ifelse(is.na(lonely), NA, lonely3 != "Rarely/Never"),
+    low_support  = ifelse(is.na(support), NA, support3 != "Always/Usually"),
+    age3 = cut(age, breaks = c(18, 40, 65, Inf), right = FALSE,
+               labels = c("18-39", "40-64", "65+")),
+    income4 = fct_collapse(income,
+                           "<$25k"    = c("<$10k", "$10-15k", "$15-20k", "$20-25k"),
+                           "$25-50k"  = c("$25-35k", "$35-50k"),
+                           "$50-100k" = c("$50-75k", "$75-100k"),
+                           "$100k+"   = c("$100-150k", "$150-200k", "$200k+")),
+    phys_group = cut(PHYSHLTH, breaks = c(-Inf, 0, 13, 30),
+                     labels = c("0 days", "1-13 days", "14-30 days"))
   )
 ```
 
@@ -295,6 +322,22 @@ prevalences; `sleep_group` follows the CDC cut-off (7-8 h recommended, under 7 h
 "short sleep"); income keeps **"Missing" as a level** instead of dropping
 20% of the sample; the design variables and an `sdoh_state` flag are carried
 along.
+
+The variables in the second block are only needed for the later sections. They
+are created here so that the survey design object (built once on the full file
+in Section 9) already contains them:
+
+* `lonely3` / `support3` collapse the five-point items into three levels. The
+  extreme levels ("Always", "Never") are fairly small, so collapsing gives
+  stable subgroup estimates when they are crossed with other factors
+  (Section 13).
+* `lonely_any` / `low_support` are binary versions used to compare lonely and
+  not-lonely respondents on the covariates (Section 10).
+* `lonely_num` / `support_num` keep the 1-5 coding to check whether the risk
+  changes in equal steps across levels (Section 12).
+* `age3`, `income4` and `phys_group` are coarse versions of age, income and
+  physically unhealthy days for cross-classification; finer groupings would
+  leave too few respondents in many cells.
 
 # Numeric Variables
 
@@ -379,7 +422,7 @@ have ever been told they have a depressive disorder. Women (53%) and adults
 (20%) is larger than any single income bracket, so dropping it would discard a
 fifth of the data. About 31% sleep less than 7 hours. For `lonely` and
 `support` the percentages are out of *all* respondents, so the 70% "Missing"
-bar dominates; Section 6 shows them among the respondents who were actually
+bar dominates; Section 9 shows them among the respondents who were actually
 asked.
 
 # Mental Health by Each Factor (unweighted)
@@ -762,7 +805,76 @@ consistent with people who broke off before the module being somewhat more
 distressed, so the module data are not missing completely at random within
 states; note this as a limitation.
 
+## How much do the survey weights matter?
+
+Sections 5-6 showed that the raw sample is older and more female than the adult
+population. Before relying on weighted estimates we check two things in the
+analysis domain: (i) how variable the weights are, because highly variable
+weights inflate variances (the Kish design effect
+$\text{deff} = n\sum w_i^2 / (\sum w_i)^2$, and effective sample size
+$n/\text{deff}$); and (ii) how much weighting changes the composition of the
+sample on the factors most related to distress (age, sex, race). If the
+composition changes a lot, unweighted summaries (Sections 5-7) are not
+representative and all later sections must be weighted.
+
+```{r weight-diag, fig.height = 2.8}
+dom_w <- eda$weight[eda$analysis_domain]
+kish_deff <- length(dom_w) * sum(dom_w^2) / sum(dom_w)^2
+weight_diag <- tibble(
+  n = length(dom_w),
+  min_w = min(dom_w), median_w = median(dom_w), max_w = max(dom_w),
+  max_over_median = max(dom_w) / median(dom_w),
+  kish_deff = kish_deff,
+  effective_n = length(dom_w) / kish_deff
+)
+kable(weight_diag, digits = 1, format.args = list(big.mark = ","),
+      caption = "Final weight in the analysis domain")
+stopifnot(kish_deff > 1)
+
+ggplot(tibble(w = dom_w), aes(w)) +
+  geom_histogram(bins = 60, fill = "steelblue", colour = "white") +
+  scale_x_log10(labels = scales::label_comma()) +
+  labs(x = "_LLCPWT (log scale)", y = "Respondents") +
+  theme_minimal()
+```
+
+```{r weight-composition}
+# Sample composition before and after weighting (analysis domain)
+compare_comp <- function(v) {
+  d <- eda[eda$analysis_domain & !is.na(eda[[v]]), ]
+  x <- droplevels(d[[v]])
+  tibble(variable = v, level = levels(x),
+         unweighted = 100 * as.numeric(prop.table(table(x))),
+         weighted   = 100 * as.numeric(w_props(x, d$weight)))
+}
+comp_tab <- bind_rows(lapply(c("age_group", "sex", "race"), compare_comp))
+kable(comp_tab, digits = 1, col.names = c("Variable", "Level", "Unweighted %", "Weighted %"),
+      caption = "Sample composition before and after weighting (analysis domain)")
+```
+
+The weights are **very unequal**: the largest is about
+`r round(weight_diag$max_over_median)` times the median, and the Kish design
+effect from unequal weighting alone is `r sprintf("%.1f", kish_deff)`. The
+`r format(weight_diag$n, big.mark = ",")` respondents in the analysis domain
+therefore carry roughly the information of
+`r format(round(weight_diag$effective_n), big.mark = ",")` simple random
+draws. This is still plenty for overall estimates, but it is why CIs for
+small subgroups in the later sections are wider than their raw n suggests.
+Weighting also **changes the composition substantially**: the share aged 70+
+falls from 31% to 19% and the share aged 18-29 rises from 11% to 18%, and the
+share of Black non-Hispanic adults doubles (6% to 12%, mostly Georgia). Since
+younger adults have the most distress, unweighted summaries understate
+distress; every estimate from here on is weighted.
+
 ## By loneliness, support and demographics
+
+Besides the two exposures we estimate weighted FMD for every covariate that
+could be a confounder. Race/ethnicity, education and marital status were not
+in the earlier version of this plot; they are added because each is a
+well-known correlate of both social isolation (e.g. living without a partner)
+and mental distress, and because Section 8 showed that race and education are
+tied to missingness. Physically unhealthy days (`phys_group`) is added because
+chronic physical illness both restricts social contact and causes distress.
 
 ```{r weighted-by}
 wprev <- function(v) {
@@ -770,9 +882,11 @@ wprev <- function(v) {
     transmute(variable, level, prev = 100 * est, lo = 100 * lo, hi = 100 * hi, n)
 }
 w_vars <- c(lonely = "Loneliness", support = "Emotional support",
-            sex = "Sex", age_group = "Age", income = "Income",
-            employment = "Employment", sleep_group = "Sleep",
-            exercise = "Exercise", depression = "Depression dx")
+            sex = "Sex", age_group = "Age", race = "Race/ethnicity",
+            education = "Education", marital = "Marital status",
+            income = "Income", employment = "Employment", sleep_group = "Sleep",
+            exercise = "Exercise", phys_group = "Phys. unhealthy days",
+            depression = "Depression dx")
 weighted_tab <- bind_rows(lapply(names(w_vars), wprev)) %>%
   mutate(variable = factor(w_vars[variable], w_vars))
 weighted_tab$level <- factor(weighted_tab$level,
@@ -785,7 +899,7 @@ kable(weighted_tab %>% filter(variable %in% c("Loneliness", "Emotional support")
       caption = "Weighted FMD prevalence by loneliness and emotional support")
 ```
 
-```{r weighted-plot, fig.height = 8, fig.width = 7, out.width = "95%"}
+```{r weighted-plot, fig.height = 11, fig.width = 7, out.width = "95%"}
 ggplot(weighted_tab, aes(prev, level)) +
   geom_vline(xintercept = ref_line, linetype = 2, colour = "grey50") +
   geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, colour = "steelblue") +
@@ -832,34 +946,536 @@ clear:
   "Always". Loneliness and support therefore carry overlapping but distinct
   information, which argues for modelling both together and testing an
   interaction.
-* The demographic patterns from Section 5 hold after weighting (younger,
+* The demographic patterns from Section 7 hold after weighting (younger,
   female, lower income, unable to work, short sleep, no exercise, depression
   diagnosis all higher). Income "Missing" sits near the middle of the income
   gradient, so keeping it as a category loses little and keeps 20% of the
   sample.
-* Confidence intervals are narrow (n of about 64,000 in the domain), so the
-  differences are not sampling noise. The confounders above (age, sex, income,
-  employment, sleep, depression) differ by loneliness and must be adjusted for
-  in the survey-weighted logistic model.
+* Of the newly added factors, **physically unhealthy days** has the largest
+  gradient after loneliness (about 9% with 0 days vs 41% with 14+ days).
+  **Marital status** matters too: married respondents have the lowest FMD
+  (12%) and separated, unmarried-couple and never-married respondents the
+  highest (22-26%). Education shows a clear step for college graduates (12% vs
+  18-20%). Race differences are smaller, apart from multiracial adults (27%).
+* Most confidence intervals are narrow (effective n of about 14,000 in the
+  domain), so the large differences are not sampling noise. Section 10 checks
+  which of these factors also differ between lonely and not-lonely people.
 
-# Summary and Next Steps
+# Who Is Lonely? Covariate Imbalance by Exposure
 
-1. **Outcome**: use `fmd` (14+ poor mental health days); the raw day count is
-   zero-inflated and heaped.
-2. **Population**: 14 states that fielded the SDOH module on their whole sample
-   (n about 76,000; about 64,000 answered both items). Results generalise to these
-   states, not to the U.S.
-3. **Missing data**: SDOH items are missing by design (state choice) plus
-   break-offs. Respondents with missing SDOH items, income or sleep differ
-   from the rest mainly in demographics/SES (|SMD| up to 0.3-0.4), not in
-   mental health (|SMD| < 0.1 for mental days), which supports a
-   missing-at-random assumption given covariates. Income keeps a "Missing"
-   level; sleep and other covariates use complete cases (Georgia is missing
-   half its sleep data); multiple imputation and excluding Georgia are
-   sensitivity analyses.
-4. **Main analysis**: survey-weighted logistic regression of FMD on loneliness
-   and support (plus their interaction), adjusted for age, sex, marital
-   status, income, employment, sleep and exercise, using the design on the full
-   file with a domain subset.
-5. **Computation**: the fast linearisation estimator above (verified against
-   `survey`) makes design-based subgroup estimates on 356k records practical.
+**Why.** Section 9 shows *crude* differences in distress by loneliness and
+support. A crude difference is only informative about loneliness itself if
+lonely and not-lonely people are otherwise similar. Any covariate that differs
+between the exposure groups **and** is related to distress (Section 9) is a
+potential confounder. Here we measure the imbalance directly with the same
+weighted SMD used in Section 8: the `missing_table()` function only needs a
+TRUE/FALSE grouping, so instead of "missing vs observed" we pass "lonely vs not
+lonely" (Always/Usually/Sometimes vs Rarely/Never) and "low support vs high
+support" (Sometimes/Rarely/Never vs Always/Usually). The outcome variables are
+left out on purpose: we want to see the covariates only.
+
+```{r confounding}
+conf_num <- c("age", "sleep_hours", "physical_days")
+conf_cat <- c("sex", "age_group", "race", "education", "income", "employment",
+              "marital", "sleep_group", "exercise", "phys_group", "depression")
+
+tab_lonely  <- missing_table(eda, eda$lonely_any %in% TRUE, eda$analysis_domain,
+                             conf_num, conf_cat)
+tab_support <- missing_table(eda, eda$low_support %in% TRUE, eda$analysis_domain,
+                             conf_num, conf_cat)
+
+# Only the summary row of each variable (one SMD per variable)
+smd_exposure <- bind_rows(
+  tab_lonely  %>% filter(!is.na(SMD)) %>% mutate(comparison = "Lonely vs not lonely"),
+  tab_support %>% filter(!is.na(SMD)) %>% mutate(comparison = "Low vs high support")
+)
+kable(smd_exposure %>% select(comparison, variable, SMD) %>%
+        pivot_wider(names_from = comparison, values_from = SMD) %>%
+        arrange(desc(`Lonely vs not lonely`)),
+      digits = 2, caption = "Weighted SMD of each covariate between exposure groups")
+```
+
+```{r confounding-detail}
+# Detail for the most imbalanced variables
+kable(tab_lonely %>%
+        mutate(block = na_if(variable, "")) %>% fill(block) %>%   # variable name on every row
+        filter(block %in% c("marital", "employment", "sleep_group",
+                            "depression")) %>% select(-block),
+      digits = 2, col.names = c("Variable", "Level", "Not lonely", "Lonely", "SMD"),
+      caption = "Selected covariates by loneliness (weighted, analysis domain)")
+```
+
+```{r confounding-plot, fig.height = 4}
+ggplot(smd_exposure, aes(abs(SMD), reorder(variable, abs(SMD)), colour = comparison)) +
+  annotate("rect", xmin = 0, xmax = 0.1, ymin = -Inf, ymax = Inf, fill = "grey92") +
+  geom_vline(xintercept = c(0.1, 0.2), linetype = c(2, 3), colour = "grey50") +
+  geom_point(size = 2.3, position = position_dodge(width = 0.5)) +
+  scale_colour_manual(values = c("#D73027", "steelblue")) +
+  labs(x = "|Standardized mean difference| between exposure groups", y = NULL,
+       colour = NULL, title = "Covariate imbalance by loneliness and by support",
+       subtitle = "Grey band: |SMD| < 0.1; dotted line: 0.2") +
+  theme_minimal() +
+  theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+About `r round(100 * w_mean(eda$lonely_any[eda$analysis_domain], eda$weight[eda$analysis_domain]))`%
+of adults in the domain feel lonely at least sometimes, and
+`r round(100 * w_mean(eda$low_support[eda$analysis_domain], eda$weight[eda$analysis_domain]))`%
+get emotional support only sometimes or less. Both groups differ strongly from
+the rest, so the crude gradients in Section 9 are **not** clean measures of
+the role of loneliness or support:
+
+* **Loneliness** is most imbalanced on **marital status** (SMD 0.60: 32% of
+  lonely adults are married vs 60% of the not lonely, and 33% vs 18% never
+  married), **depression diagnosis** (0.59: 39% vs 14%), income, physical
+  health, short sleep and employment (unable to work 10% vs 5%), all with
+  |SMD| between 0.3 and 0.4. Lonely adults are also younger (mean age 47 vs 52).
+  Sex is nearly balanced (SMD 0.09).
+* **Low support** shows a similar list, but with relatively more weight on
+  SES and race: sleep (0.46), marital status, income, depression, and
+  education and race (about 0.3; Black non-Hispanic 17% vs 11%), while age
+  matters less.
+
+Every variable except sex is above the 0.1 threshold for at least one
+exposure, and almost all are also related to distress (Section 9), so they
+are candidate confounders. Some need a different interpretation.
+**Depression diagnosis** (and, to a lesser degree, physical health and short
+sleep) may be a *consequence* of loneliness or part of the same process as
+mental distress rather than a cause of loneliness. Adjusting for such a
+variable would remove part of the association we want to study, so later
+analyses should show results with and without it.
+
+# Associations Among the Explanatory Variables
+
+**Why.** Several covariates measure overlapping things: retirement is mostly
+a matter of age, "unable to work" overlaps with poor physical health, and
+loneliness and emotional support are two views of the same social
+relationships. Strongly associated predictors make it hard to separate their
+effects (unstable, hard-to-interpret coefficients) and point to variables that
+may sit on the causal path rather than being confounders. Depression
+diagnosis and physically unhealthy days are of particular interest: if they
+are very strongly tied to the outcome they may be *consequences* or proxies of
+mental distress rather than causes. Because all variables are categorical we
+use **Cramér's V** (0 = no association, 1 = perfect), computed unweighted in
+the analysis domain (it is a description of overlap, not a population
+estimate).
+
+```{r cramers-v, fig.height = 5.5, fig.width = 6.5}
+cramers_v <- function(x, y) {
+  tab <- table(x, y)
+  tab <- tab[rowSums(tab) > 0, colSums(tab) > 0, drop = FALSE]
+  chi2 <- suppressWarnings(chisq.test(tab, correct = FALSE)$statistic)
+  sqrt(as.numeric(chi2) / (sum(tab) * (min(dim(tab)) - 1)))
+}
+
+cv_vars <- c("fmd", "lonely", "support", "age_group", "sex", "race", "education",
+             "income", "employment", "marital", "sleep_group", "exercise",
+             "phys_group", "depression")
+dd <- eda[eda$analysis_domain, cv_vars]
+
+cv_tab <- expand.grid(v1 = cv_vars, v2 = cv_vars, stringsAsFactors = FALSE) %>%
+  filter(match(v1, cv_vars) > match(v2, cv_vars)) %>%       # lower triangle only
+  mutate(V = mapply(function(a, b) cramers_v(dd[[a]], dd[[b]]), v1, v2),
+         v1 = factor(v1, cv_vars), v2 = factor(v2, cv_vars))
+
+ggplot(cv_tab, aes(v2, v1, fill = V)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", V)), size = 2.4) +
+  scale_fill_gradient(low = "#F7F7F7", high = "#D73027", limits = c(0, NA)) +
+  labs(x = NULL, y = NULL, fill = "Cramér's V",
+       title = "Pairwise association (analysis domain, unweighted)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+
+kable(cv_tab %>% arrange(desc(V)) %>% head(8), digits = 2,
+      col.names = c("Variable 1", "Variable 2", "Cramér's V"),
+      caption = "Strongest pairwise associations")
+```
+
+No pair of explanatory variables is close to redundant: the largest values
+are about 0.4, far from 1. The strongest associations are:
+
+* **Depression diagnosis and FMD** (V = 0.38), the strongest link of any
+  variable with the outcome, slightly stronger than loneliness (0.36). Together
+  with Section 10 this supports treating depression as closely tied to the
+  outcome (a near-proxy or mediator) rather than an ordinary confounder.
+* **Employment and age** (0.38) and **marital status and age** (0.29): retired
+  and widowed respondents are mostly old, students and never-married
+  respondents mostly young. Their crude associations with FMD partly reflect
+  age, so they should be read together with age.
+* **Loneliness and support** are only moderately associated (V = 0.26).
+  They overlap but are clearly **not the same measure**, which matches the
+  heatmap in Section 9 and justifies looking at them jointly rather than
+  choosing one.
+
+The weak associations of race, sex and education with FMD (V < 0.1) mean that
+these variables are more likely to matter as confounders (through their links
+with the exposures) than as strong predictors.
+
+# Shape of the Associations
+
+**Why.** Before choosing how to enter a variable in any later analysis we look
+at how distress changes across its values. Three questions:
+
+1. **Age** is measured in single years. Is the change in distress with age
+   smooth and roughly linear, or curved (in which case a linear age term is
+   wrong and groups or a spline are needed)?
+2. **Loneliness and support** are 5-point ordered scales. If distress changes
+   by about the same amount on the **log-odds scale** at each step, a single
+   linear "trend" term summarises the scale; if not (e.g. the non-monotone
+   support pattern seen in Section 9), the levels must be kept as categories.
+   We use the log-odds scale because that is the scale a logistic model is
+   linear on.
+3. **Sleep** looked U-shaped in Section 9; single-hour estimates show where
+   the minimum is and whether the CDC groups (<=5, 6, 7-8, >=9 h) capture it.
+
+All estimates are weighted and restricted to the analysis domain; the CI on
+the log-odds scale uses the delta method, $\text{SE}(\text{logit}\,\hat p) =
+\text{SE}(\hat p) / \{\hat p(1-\hat p)\}$.
+
+```{r shape-age, fig.height = 3.2}
+add_logit <- function(res) {
+  res %>% mutate(logit = qlogis(est), se_logit = se / (est * (1 - est)),
+                 logit_lo = logit - 1.96 * se_logit, logit_hi = logit + 1.96 * se_logit)
+}
+
+age_curve <- svy_mean_by(des, "fmd", "age", domain = eda$analysis_domain) %>%
+  mutate(age = as.numeric(as.character(level)))
+
+ggplot(age_curve, aes(age, 100 * est)) +
+  geom_linerange(aes(ymin = 100 * lo, ymax = 100 * hi), colour = "grey70") +
+  geom_point(colour = "steelblue", size = 1.2) +
+  geom_smooth(aes(weight = 1 / se^2), method = "loess", span = 0.5,
+              se = FALSE, colour = "#D73027", linewidth = 0.8) +
+  labs(x = "Age (years; 80 = 80+)", y = "FMD, weighted %",
+       title = "Frequent mental distress by single year of age") +
+  theme_minimal()
+```
+
+FMD is **not linear in age**. It is roughly flat at about 20% from 18 to the
+early 40s, then declines steadily, from about 17% around 50-60 to about 8% at
+70 and over. (The single point at age 18 is high but rests on few
+respondents.) A single linear age term would put the decline in the wrong
+place, overstating differences among young adults and understating them among
+older adults. The age groups used so far, or a spline, capture the shape.
+
+```{r shape-scales, fig.height = 3.2}
+scale_lab <- c("Always", "Usually", "Sometimes", "Rarely", "Never")
+scale_curve <- bind_rows(
+  svy_mean_by(des, "fmd", "lonely_num", domain = eda$analysis_domain) %>%
+    mutate(item = "Feels lonely"),
+  svy_mean_by(des, "fmd", "support_num", domain = eda$analysis_domain) %>%
+    mutate(item = "Gets emotional support")
+) %>%
+  add_logit() %>%
+  mutate(score = as.numeric(as.character(level)))
+
+ggplot(scale_curve, aes(score, logit)) +
+  geom_smooth(method = "lm", se = FALSE, linetype = 2, colour = "grey50",
+              linewidth = 0.6) +
+  geom_errorbar(aes(ymin = logit_lo, ymax = logit_hi), width = 0.1,
+                colour = "steelblue") +
+  geom_point(colour = "steelblue", size = 2) +
+  facet_wrap(~ item) +
+  scale_x_continuous(breaks = 1:5, labels = scale_lab) +
+  labs(x = NULL, y = "log-odds of FMD (95% CI)",
+       title = "Is the scale linear on the log-odds scale?",
+       subtitle = "Dashed line: straight-line fit through the five points") +
+  theme_minimal() + theme(panel.grid.minor = element_blank())
+
+# Step-to-step change in log-odds
+kable(scale_curve %>% group_by(item) %>%
+        transmute(step = paste(scale_lab[score - 1], "->", scale_lab[score]),
+                  change_logit = logit - lag(logit)) %>%
+        filter(!is.na(change_logit)),
+      digits = 2, caption = "Change in log-odds of FMD between adjacent levels")
+```
+
+Neither scale has equal steps. For **loneliness** the curve is S-shaped: the
+big jumps in log-odds are Usually -> Sometimes and Sometimes -> Rarely (about
+1.1-1.2 each), while the steps at the two ends are about 0.4-0.5. A straight
+line through the five points underestimates the contrast in the middle and
+overstates it at the ends. For **support** the curve rises steadily from
+Always to Rarely and then **falls** for Never, so a linear trend is clearly
+wrong. Both items should therefore be kept as **categories** (five levels, or
+the three-level `lonely3` / `support3` versions when cells are small), not as
+1-5 scores.
+
+```{r shape-sleep, fig.height = 3}
+sleep_curve <- svy_mean_by(des, "fmd", "sleep_hours",
+                           domain = eda$analysis_domain & eda$sleep_hours %in% 3:12) %>%
+  mutate(hours = as.numeric(as.character(level)))
+
+ggplot(sleep_curve, aes(hours, 100 * est)) +
+  geom_errorbar(aes(ymin = 100 * lo, ymax = 100 * hi), width = 0.2, colour = "steelblue") +
+  geom_point(colour = "steelblue", size = 2) +
+  geom_line(colour = "steelblue", alpha = 0.5) +
+  geom_text(aes(y = 100 * hi, label = paste0("n=", n)), vjust = -0.6, size = 2.3) +
+  scale_x_continuous(breaks = 3:12) +
+  labs(x = "Hours of sleep", y = "FMD, weighted %",
+       title = "Frequent mental distress by hours of sleep (3-12 h)") +
+  theme_minimal() + theme(panel.grid.minor = element_blank())
+```
+
+The U-shape is confirmed. FMD is lowest at 7-8 hours (10-11%) and rises
+steeply below that (20% at 6 h, 34% at 5 h, over 40% at 3-4 h). On the long
+side, 9 hours (12%) is close to the minimum, but 10 or more hours is clearly
+worse (about 21% at 10 h). The CDC group ">=9 h" therefore mixes a low-risk
+9-hour group with a high-risk 10+ hour group. Separating ">=10 h" from 9 h
+would describe the long-sleep end better. Very long sleep is also likely to
+reflect illness or depression rather than cause distress.
+
+# Does the Loneliness Gradient Differ Between Groups?
+
+**Why.** An *effect modifier* is a variable for which the loneliness-distress
+association itself is different in different groups. We check three candidates,
+each with a substantive reason:
+
+* **Sex**: women report more distress (Section 9) and tend to have larger
+  social networks, so loneliness may mean something different for men and
+  women.
+* **Age**: loneliness among young adults (often students or recently moved)
+  and among older adults (often widowed, living alone, retired) has different
+  causes and may carry different risk.
+* **Income**: people with fewer resources may be less able to buffer the
+  effects of isolation (e.g. pay for activities, travel to see family).
+
+For each candidate we plot weighted FMD across the three loneliness levels
+separately by group. **Parallel lines** (on the scale examined) mean no
+modification; lines that fan out mean the gradient differs. A gradient can be
+the same on one scale and different on another, so the table reports three
+scales: the absolute difference (percentage points), the ratio of
+prevalences, and the **odds ratio**. The odds ratio matters most for later
+work, because logistic regression measures interactions on that scale.
+
+```{r em-fun}
+# Weighted FMD for each loneliness level x modifier group
+em_by <- function(modifier) {
+  eda$tmp_int <- interaction(eda$lonely3, eda[[modifier]], sep = "|")
+  des$data <- eda                     # local copies; global objects unchanged
+  svy_mean_by(des, "fmd", "tmp_int", domain = eda$analysis_domain) %>%
+    separate(level, c("lonely3", "group"), sep = "\\|") %>%
+    mutate(lonely3 = factor(lonely3, levels(eda$lonely3)),
+           group = factor(group, levels(eda[[modifier]])),
+           modifier = modifier)
+}
+
+plot_em <- function(res, title) {
+  ggplot(res, aes(lonely3, 100 * est, colour = group, group = group)) +
+    geom_line(position = position_dodge(width = 0.3)) +
+    geom_pointrange(aes(ymin = 100 * lo, ymax = 100 * hi), size = 0.25,
+                    position = position_dodge(width = 0.3)) +
+    labs(x = "Feels lonely", y = "FMD, weighted %", colour = NULL, title = title) +
+    theme_minimal() + theme(legend.position = "right")
+}
+
+em_res <- list(sex = em_by("sex"), age3 = em_by("age3"), income4 = em_by("income4"))
+```
+
+```{r em-plots, fig.height = 2.6, fig.width = 6.5, out.width = "80%"}
+print(plot_em(em_res$sex, "Loneliness x sex"))
+print(plot_em(em_res$age3, "Loneliness x age"))
+print(plot_em(em_res$income4, "Loneliness x income"))
+```
+
+```{r em-table}
+# Gradient within each group: most lonely vs least lonely
+em_summary <- bind_rows(em_res) %>%
+  group_by(modifier, group) %>%
+  summarise(fmd_rarely = 100 * est[lonely3 == "Rarely/Never"],
+            fmd_often  = 100 * est[lonely3 == "Always/Usually"],
+            .groups = "drop") %>%
+  mutate(difference_pp = fmd_often - fmd_rarely,
+         ratio = fmd_often / fmd_rarely,
+         # odds ratio: the scale on which a logistic model would measure modification
+         odds_ratio = (fmd_often / (100 - fmd_often)) / (fmd_rarely / (100 - fmd_rarely)))
+kable(em_summary, digits = 1,
+      col.names = c("Modifier", "Group", "FMD % Rarely/Never", "FMD % Always/Usually",
+                    "Difference (pp)", "Ratio", "Odds ratio"),
+      caption = "Loneliness gradient within subgroups (weighted)")
+```
+
+Loneliness is strongly associated with distress in **every** subgroup: FMD is
+5-10 times higher among the most lonely than among the least lonely. How
+much the gradient differs depends on the scale:
+
+* **Sex**: women have higher FMD at every loneliness level, and the absolute
+  gap is larger in women (52 vs 44 points). The odds ratios, however, are
+  almost the same (about 14-15). On the logistic scale there is **little
+  evidence of modification by sex**.
+* **Age**: the gradient is weaker in adults 65+ (32 points, OR about 11) than
+  in 18-39 year olds (53 points, OR about 15), because fewer lonely older adults
+  report distress (37% vs 63%). This is a **moderate** difference and worth
+  testing.
+* **Income**: on the absolute scale the lines nearly overlap, but on the
+  ratio and odds scales this is the clearest pattern. Among the *not lonely*, FMD falls
+  with income (13% to 7%), but among the *often lonely* it is about the same
+  (53-66%) at every income. The ratio therefore grows from about 4 in the
+  lowest income group to about 10 in the highest, and the odds ratio roughly
+  triples. Put differently, higher income protects against distress mainly
+  for people who are not lonely. **Loneliness x income** is the strongest
+  candidate interaction, followed by loneliness x age. The CI for lonely
+  high-income adults is wide (n = 400), so this needs a formal test.
+
+# Sparse Categories
+
+**Why.** A category with few respondents, or few respondents with the outcome,
+gives an unstable estimate with a very wide CI, and in a regression with many
+covariates it can produce huge or non-estimable coefficients. Section 6 showed
+that several categories are small in the full file; inside the analysis domain
+(about one fifth of the file) they are smaller still. We count respondents and
+FMD "events" (people with 14+ days) for every level of every variable that
+will be used later, and for every loneliness x support cell (both items will
+be cross-classified). A common rule of thumb is to look closely at any level
+with fewer than about 100 events.
+
+```{r sparse}
+sparse_vars <- c("lonely", "support", "age_group", "sex", "race", "education",
+                 "income", "employment", "marital", "sleep_group", "exercise",
+                 "phys_group")
+sparse_tab <- bind_rows(lapply(sparse_vars, function(v) {
+  eda %>% filter(analysis_domain, !is.na(.data[[v]]), !is.na(fmd)) %>%
+    group_by(level = as.character(.data[[v]])) %>%
+    summarise(n = n(), events = sum(fmd), .groups = "drop") %>%
+    mutate(variable = v, .before = 1)
+}))
+kable(sparse_tab %>% filter(events < 300) %>% arrange(events),
+      format.args = list(big.mark = ","),
+      caption = "Levels with fewer than 300 FMD events (analysis domain, unweighted)")
+
+joint_cells <- eda %>% filter(analysis_domain, !is.na(fmd)) %>%
+  group_by(lonely, support) %>%
+  summarise(n = n(), events = sum(fmd), .groups = "drop")
+kable(joint_cells %>% filter(events < 100) %>% arrange(events),
+      caption = "Loneliness x support cells with fewer than 100 FMD events")
+```
+
+For single variables **sparsity is not a problem**: the smallest level
+(`r sparse_tab$variable[which.min(sparse_tab$events)]` =
+`r sparse_tab$level[which.min(sparse_tab$events)]`) still has
+`r min(sparse_tab$events)` events, and only the two top income brackets and
+the student and long-term unemployed employment groups fall below 300. The
+original categories can therefore be kept for main effects; collapsing the
+top income brackets ($150k+) is an option but is not required.
+
+Sparsity appears when variables are **crossed**. Of the 25 loneliness x
+support cells, `r sum(joint_cells$events < 100)` have fewer than 100 events,
+the smallest being "Rarely lonely, Never support"
+(`r with(joint_cells, events[which.min(events)])` events). These are the
+discordant combinations (lonely but well supported, or not lonely but
+unsupported), which are exactly the cells an interaction between the two
+items depends on. A full 5 x 5 interaction would rest on thin cells, while the
+3 x 3 version (`lonely3` x `support3`) leaves every cell with several hundred
+events. The same applies to the subgroup analyses in Section 13, which is why
+those use `lonely3`.
+
+# Differences Between the 14 States
+
+**Why.** The analysis population pools 14 states. If one or two states had
+very different levels of distress or loneliness, pooled results could be
+driven by them, and state would need to be taken into account (the strata are
+already nested within states, but the *level* of distress may still differ).
+Georgia deserves special attention because half of its sleep data is missing
+(Section 8). We estimate weighted FMD and the share who are lonely
+"Always/Usually" for each state, and check whether states with more
+loneliness also have more distress.
+
+```{r states, fig.height = 4.2, fig.width = 7, out.width = "95%"}
+eda$state_name   <- factor(state_names[as.character(eda$state)])
+eda$lonely_often <- as.integer(eda$lonely3 == "Always/Usually")
+des$data <- eda
+
+state_est <- bind_rows(
+  svy_mean_by(des, "fmd", "state_name", domain = eda$analysis_domain) %>%
+    mutate(measure = "FMD (14+ days)"),
+  svy_mean_by(des, "lonely_often", "state_name", domain = eda$analysis_domain) %>%
+    mutate(measure = "Lonely always/usually")
+)
+state_order <- state_est %>% filter(measure == "FMD (14+ days)") %>%
+  arrange(est) %>% pull(level) %>% as.character()
+state_est$level <- factor(state_est$level, state_order)
+
+ggplot(state_est, aes(100 * est, level)) +
+  geom_errorbarh(aes(xmin = 100 * lo, xmax = 100 * hi), height = 0, colour = "steelblue") +
+  geom_point(colour = "steelblue", size = 1.8) +
+  facet_wrap(~ measure, scales = "free_x") +
+  labs(x = "Weighted % (95% CI)", y = NULL,
+       title = "Distress and loneliness by state (analysis domain)") +
+  theme_minimal() + theme(panel.grid.minor = element_blank())
+
+state_wide <- state_est %>% select(level, measure, est) %>%
+  pivot_wider(names_from = measure, values_from = est)
+state_cor <- cor(state_wide$`FMD (14+ days)`, state_wide$`Lonely always/usually`)
+stopifnot(nrow(state_wide) == 14)
+```
+
+Note that the "14 states" include two territories, **Guam and Puerto Rico**.
+FMD ranges from about 11% (Guam, Puerto Rico) to about 20% (West Virginia).
+Most U.S. states lie between 15% and 18%, and Georgia is close to the middle,
+so its missing sleep data are not hiding an unusual state. Frequent
+loneliness ranges from 5% (Hawaii) to 12% (Puerto Rico). Across states the two
+measures are essentially **uncorrelated** (r =
+`r sprintf("%.2f", state_cor)`), and Puerto Rico combines the *most*
+loneliness with one of the *lowest* distress levels. State-level differences
+in distress are therefore not explained by state-level loneliness. They
+probably reflect other contextual or cultural factors, including possible
+differences in how the questions are understood or answered in the
+territories. Implications: state should be accounted for when pooling,
+and results should be checked with the two territories excluded.
+
+# Summary and Implications
+
+What the data show, and what each finding means for the analysis that
+follows:
+
+1. **Outcome.** The raw count of poor mental health days is zero-inflated
+   and heaped at 5, 10, ..., 30, so the binary `fmd` (14+ days) is the
+   outcome.
+2. **Population.** The analysis population is the 14 states/territories
+   (including Guam and Puerto Rico) that fielded the SDOH module on their
+   whole sample: about 76,000 respondents, of whom
+   `r format(sum(eda$analysis_domain), big.mark = ",")` answered both items.
+   Results apply to these jurisdictions, not to the whole U.S.
+3. **Weights.** Weighting is essential, because it shifts the sample toward
+   younger and more diverse adults. It is also costly: the Kish design effect
+   is `r sprintf("%.1f", kish_deff)`, so the effective sample size is about
+   `r format(round(weight_diag$effective_n, -2), big.mark = ",")`. Small
+   subgroups will have wide CIs.
+4. **Missing data.** The SDOH items are missing mostly by design (the state
+   did not field the module) and otherwise because of break-offs. Respondents
+   with missing SDOH items, income or sleep differ in demographics and SES,
+   not in mental health. Income keeps a "Missing" level; Georgia is missing
+   half its sleep data.
+5. **Exposures.** Loneliness has the steepest crude gradient (about 7% to 62%
+   FMD). Support is strong but non-monotone ("Never" lower than "Rarely").
+   The two items are only moderately related (Cramér's V = 0.26) and are most
+   informative together. Neither is linear on the log-odds scale, so both
+   should be treated as **categories**, not 1-5 scores.
+6. **Confounding.** Lonely and poorly supported adults differ markedly on
+   marital status, income, employment, education, race, age, sleep and
+   physical health (|SMD| 0.2-0.6). Crude gradients therefore overstate the
+   role of loneliness, and all these variables need to be taken into
+   account. **Depression diagnosis** (V = 0.38 with FMD) and, to a lesser
+   extent, physical health and sleep may lie on the pathway from loneliness
+   to distress. Results should be shown with and without them.
+7. **Functional form.** Age has a plateau-then-decline shape (flat to the
+   early 40s, then falling to about 8% at 70+), so it should be entered as
+   groups or a spline. Sleep
+   is U-shaped with the minimum at 7-8 h, and 10+ h is worse than 9 h.
+8. **Effect modification.** The loneliness gradient is large in every
+   subgroup. On the odds-ratio scale it hardly differs by sex, is somewhat
+   weaker at 65+, and is clearly **stronger at higher income** (higher income
+   protects mainly people who are not lonely). The interactions to examine
+   are loneliness x income, loneliness x age, and loneliness x support.
+9. **Sparse cells.** All single-variable levels have at least
+   `r min(sparse_tab$events)` events. Several 5 x 5 loneliness x support cells
+   do not, so the 3-level versions should be used whenever the items are
+   crossed.
+10. **States.** FMD varies from about 11% to 20% across jurisdictions, and
+    this variation is unrelated to state-level loneliness. Puerto Rico and Guam
+    stand out (low FMD, high loneliness in Puerto Rico). State should be
+    accounted for, with a check excluding the territories.
+11. **Computation.** The vectorised linearisation estimator (verified
+    against `survey`) makes all the design-based domain estimates above
+    practical on the 356,000-record file.
