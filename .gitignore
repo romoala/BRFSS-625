@@ -56,3 +56,9 @@ src/*.dll
 data/
 *.XPT
 *.rds
+
+# local-only tools, not part of the course project
+dashboard/
+
+# macOS Finder metadata
+.DS_Store
