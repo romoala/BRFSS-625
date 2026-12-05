@@ -41,7 +41,8 @@ not-lonely respondents (potential confounding, Section 10), associations among
 the explanatory variables (Section 11), the shape of the age, loneliness,
 support and sleep associations (Section 12), whether the loneliness gradient
 differs by sex, age or income (Section 13), sparse categories (Section 14) and
-differences between states (Section 15). Sections 1-7 describe the *sample*;
+differences between states, including a comparison with all 19 module states
+(Section 15). Sections 1-7 describe the *sample*;
 Sections 8-15 use the survey weights to describe the *population* of the 14
 states.
 
@@ -217,27 +218,42 @@ state_tab <- fielded_tab %>%
   summarise(any_version = any(fielded), all_versions = all(fielded), .groups = "drop") %>%
   filter(any_version) %>%
   mutate(state = state_names[as.character(`_STATE`)],
-         design = ifelse(all_versions, "Whole state sample", "Split version only"))
+         design = ifelse(all_versions, "Every version has responses",
+                         "One version entirely blank"))
 
 kable(state_tab %>% group_by(design) %>%
         summarise(n_states = n(), states = paste(sort(state), collapse = ", ")),
-      caption = "States that fielded the SDOH module")
+      caption = "States with SDOH module responses")
+
+# Respondents and module answers by questionnaire version in the five states
+# that have a blank version
+kable(clean %>%
+        filter(`_STATE` %in% state_tab$`_STATE`[!state_tab$all_versions]) %>%
+        group_by(state = state_names[as.character(`_STATE`)], version = qst_version) %>%
+        summarise(n = n(), answered = sum(!is.na(sdlonely_raw)), .groups = "drop") %>%
+        pivot_wider(names_from = version, values_from = c(n, answered)),
+      caption = "Respondents (n_v) and SDLONELY answers (answered_v) by questionnaire version v")
 
 sdoh_states <- state_tab$`_STATE`[state_tab$all_versions]
 ```
 
-Of the ~70% missing, about 65 points are **missing by design** (the state, or
-the state's questionnaire version, did not include the module). About 4.5
-points are respondents in module states whose interview **ended before the
-module** (almost all are `DISPCODE = 1200`, partial interviews), and only
-0.1% refused. Nineteen states fielded the module. In 14 it was on the single
-questionnaire, i.e. asked of the whole state sample, so the standard weight
-`_LLCPWT` applies. In Kansas, Maine, Massachusetts, Nebraska and Utah it was
-only on split versions 1-2; those respondents would need CDC's
-version-specific weights, so **the analysis population is the 14
-whole-sample states**. Because missingness is by design, this does not bias
-estimates for those 14 states, but results cannot be generalised to the
-whole U.S.
+Of the ~70% missing, about 65 points are **missing by design**: there are no
+module responses at all in the respondent's state, or in the respondent's
+state x questionnaire-version cell. About 4.5 points are respondents whose
+interview **ended before the module** (almost all are `DISPCODE = 1200`,
+partial interviews), and only 0.1% refused.
+
+Nineteen states have module responses. What we observe in the data is the
+following. In 14 of them **every questionnaire version** has responses. In
+Kansas, Maine, Massachusetts, Nebraska and Utah, versions 1 and 2 were
+answered, but **version 0 is entirely blank** (138-445 respondents per state,
+1-4% of the state sample). CDC's module documentation lists all 19 states
+under the main data file with the standard weight `_LLCPWT`. We nevertheless
+use the **14 states without a blank version as the main analysis
+population**, so that within the population module missingness never depends
+on which questionnaire version a respondent received. Section 15 compares
+these 14 states with all 19, and including the other five is a planned
+sensitivity analysis. Results cannot be generalised to the whole U.S.
 
 # Recode Variables for EDA
 
@@ -283,8 +299,9 @@ eda <- clean %>%
 
     # behaviours / physical health
     sleep_hours = SLEPTIM1,
-    sleep_group = cut(SLEPTIM1, breaks = c(0, 5, 6, 8, 24),
-                      labels = c("<=5 h", "6 h", "7-8 h", ">=9 h")),
+    # 9 h and >=10 h kept apart: their FMD differs clearly (Section 12)
+    sleep_group = cut(SLEPTIM1, breaks = c(0, 5, 6, 8, 9, 24),
+                      labels = c("<=5 h", "6 h", "7-8 h", "9 h", ">=10 h")),
     exercise = factor(EXERANY2, levels = 1:2, labels = c("Yes", "No")),
     physical_days = PHYSHLTH,
 
@@ -319,7 +336,8 @@ eda <- clean %>%
 Changes from the earlier version: `fmd` (0/1 for 14+ days) is the main
 outcome; `depression01` is a 0/1 version of ADDEPEV3 for computing
 prevalences; `sleep_group` follows the CDC cut-off (7-8 h recommended, under 7 h
-"short sleep"); income keeps **"Missing" as a level** instead of dropping
+"short sleep"), but splits the long end into 9 h and >=10 h because Section 12
+shows that these two groups differ; income keeps **"Missing" as a level** instead of dropping
 20% of the sample; the design variables and an `sdoh_state` flag are carried
 along.
 
@@ -563,8 +581,8 @@ group_n <- function(miss) {
 ## Loneliness / support missing vs answered
 
 "Missing" = SDLONELY or EMTSUPRT not answered (interview ended before the
-module, or don't know/refused). In the 14 states the module was asked of
-everyone, so this is the only way to be missing here.
+module, or don't know/refused). In the 14 states every questionnaire version
+has module responses, so these are the only ways to be missing here.
 
 ```{r miss-sdoh}
 miss_sdoh <- is.na(eda$lonely) | is.na(eda$support)
@@ -584,9 +602,11 @@ tend to skip others or end the interview early. Their **mental-health
 profile, however, is almost the same**: 5.6 vs 5.0 poor mental health days
 (SMD 0.06), 17.7% vs 16.4% with 14+ days, and similar depression, sleep and
 exercise. So missingness of the exposures depends mainly on demographics we
-observe, not strongly on the outcome. This supports a missing-at-random
-assumption *given age, marital status, employment and income*. These variables
-must be in the model, and the complete-case bias in the prevalence of
+observe, not strongly on the outcome. This is consistent with a
+missing-at-random assumption *given age, marital status, employment and
+income*, but it does not verify it: MAR concerns the unobserved values and
+cannot be tested with the observed data. We only found no evidence against
+it. These variables must be in the model, and the complete-case bias in the prevalence of
 distress should be small (break-offs have slightly more distress, so the
 complete-case prevalence may be a little low).
 
@@ -610,9 +630,10 @@ education (15% vs 9% without high school; SMD 0.28), are less often employed
 (35% vs 49%; SMD 0.34) and more often homemakers or retired, more often
 female, Hispanic, never married or widowed, and over-represented at both ends
 of the age range (18-29 and 70+). Surprisingly, they report **less** mental
-distress (64% vs 56% with 0 days; SMD 0.17) and less depression. A plausible
-reading is a reporting style: respondents who decline sensitive questions may
-also under-report distress. Because "Missing" is informative and is related
+distress (64% vs 56% with 0 days; SMD 0.17) and less depression. One possible
+explanation, which we cannot check with these data, is a reporting style:
+respondents who decline sensitive questions may also under-report distress.
+Because "Missing" is informative and is related
 to both SES and the outcome, dropping it would bias the sample toward
 higher-SES respondents. Keeping "Missing" as its own income level (main
 analysis) is reasonable; multiple imputation using education, employment,
@@ -693,8 +714,9 @@ analysis:
 
 1. Adjust for age, sex, race, education, employment, marital status and
    income (with a "Missing" level) in every model.
-2. Treat the SDOH items as missing at random given these covariates; state
-   the break-off mechanism as a limitation.
+2. Assume the SDOH items are missing at random given these covariates (an
+   assumption the data are consistent with but cannot confirm); state the
+   break-off mechanism as a limitation.
 3. Run sensitivity analyses: multiple imputation of income and sleep, and
    excluding Georgia.
 
@@ -704,8 +726,9 @@ analysis:
 
 BRFSS is a stratified (`_STSTR`) cluster (`_PSU`) sample with raking weights
 (`_LLCPWT`). In 2025 every respondent is its own PSU (356,158 PSUs in 2,090
-strata). On this file `survey::svymean()` takes several minutes for one
-estimate, so the functions below compute the same Taylor-linearisation
+strata). On this file a domain estimate with the `survey` package takes tens
+of seconds (timed below), which adds up over the hundreds of subgroup
+estimates in this document. The functions below compute the same Taylor-linearisation
 estimate (ratio mean, with-replacement PSU variance, single-PSU strata
 centred at the grand mean like `survey.lonely.psu = "adjust"`) with
 vectorised `rowsum()`. Subgroups are handled as **domains**: the design is
@@ -753,6 +776,28 @@ svy_mean_by <- function(des, y, by = NULL, domain = NULL) {
   res$level <- factor(res$level, levels = levels(g))
   cbind(variable = if (is.null(by)) "overall" else by, res)
 }
+
+# For contrasts between domains (Sections 12-13): the estimate and the
+# linearisation values z of one domain mean, and the covariance matrix of
+# several such estimates (one column of Z per estimate)
+dom_inf <- function(des, y, dm) {
+  yv <- as.numeric(des$data[[y]])
+  dm <- dm & !is.na(yv)
+  wd <- ifelse(dm, des$w, 0); sw <- sum(wd)
+  y0 <- ifelse(dm, yv, 0)
+  est <- sum(wd * y0) / sw
+  list(est = est, z = wd * (y0 - est) / sw, n = sum(dm))
+}
+
+lin_cov <- function(Z, des) {
+  zp     <- rowsum(as.matrix(Z), des$psu_id, reorder = TRUE)
+  zbar_h <- rowsum(zp, des$str_f, reorder = TRUE) / tabulate(des$str_f)
+  single <- des$n_h == 1
+  centre <- zbar_h[as.integer(des$str_f), , drop = FALSE]
+  centre[single, ] <- rep(colSums(zp) / des$P, each = sum(single))
+  dev <- (zp - centre) * sqrt(ifelse(single, 1, des$n_h / (des$n_h - 1)))
+  crossprod(dev)
+}
 ```
 
 ```{r validate}
@@ -769,16 +814,59 @@ kable(data.frame(sex = mine$level, survey_est = ref$fmd, fast_est = mine$est,
       caption = "Fast estimator vs survey package")
 stopifnot(isTRUE(all.equal(unname(ref$fmd), mine$est)),
           isTRUE(all.equal(unname(ref$se), mine$se)))
+
+# Covariance between two domain estimates (needed for contrasts)
+ref_cov <- vcov(svyby(~fmd, ~sex,
+                      subset(svydesign(ids = ~psu, strata = ~strata, weights = ~weight,
+                                       nest = TRUE, data = small), !is.na(fmd)),
+                      svymean, covmat = TRUE))
+des_small <- make_design(small)
+mine_cov <- lin_cov(sapply(levels(small$sex), function(l)
+  dom_inf(des_small, "fmd", small$sex %in% l)$z), des_small)
+stopifnot(isTRUE(all.equal(unname(ref_cov), unname(mine_cov))))
 ```
 
-The estimates and standard errors agree with `survey` to machine precision.
+The estimates, standard errors and the covariance between domain estimates
+agree with `survey` to machine precision. The three jurisdictions above
+(Delaware, DC, Vermont) are small and only one of them is in the analysis
+population, so we repeat the check on the design that is
+actually used later: the **full file**, with FMD estimated by loneliness level
+within the 14-state analysis domain, and we time both methods.
+
+```{r validate-domain}
+dom14 <- eda$sdoh_state & !is.na(eda$lonely) & !is.na(eda$support)
+t_survey <- system.time({
+  full_des <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight,
+                        nest = TRUE, data = eda)
+  ref14 <- svyby(~fmd, ~lonely, subset(full_des, dom14 & !is.na(fmd)), svymean)
+})[["elapsed"]]
+t_fast <- system.time({
+  mine14 <- svy_mean_by(make_design(eda), "fmd", "lonely", domain = dom14)
+})[["elapsed"]]
+rm(full_des); invisible(gc())
+
+kable(data.frame(lonely = mine14$level, survey_est = ref14$fmd, fast_est = mine14$est,
+                 survey_se = ref14$se, fast_se = mine14$se), digits = 6,
+      caption = "Fast estimator vs survey: full design, 14-state domain")
+kable(data.frame(method = c("survey (svydesign + svyby)", "vectorised linearisation"),
+                 seconds = c(t_survey, t_fast)), digits = 2,
+      caption = "Elapsed time for the five estimates above")
+stopifnot(isTRUE(all.equal(unname(ref14$fmd), mine14$est)),
+          isTRUE(all.equal(unname(ref14$se), mine14$se)))
+```
+
+On the full design the two methods again agree to machine precision. The
+`survey` package needed `r sprintf("%.0f", t_survey)` seconds for these five
+domain means, the vectorised version `r sprintf("%.1f", t_fast)` seconds
+(about `r round(t_survey / t_fast)` times faster). Times are from one run on
+a laptop and vary between runs.
 
 ## Overall and SDOH-domain prevalence
 
 ```{r design}
 des <- make_design(eda)                       # design on the FULL data
 
-# Analysis domain: 14 whole-sample SDOH states, answered both module items
+# Analysis domain: 14 SDOH states (no blank version), answered both module items
 eda$analysis_domain <- eda$sdoh_state & !is.na(eda$lonely) & !is.na(eda$support)
 
 overall <- bind_rows(
@@ -1032,7 +1120,7 @@ the role of loneliness or support:
   |SMD| between 0.3 and 0.4. Lonely adults are also younger (mean age 47 vs 52).
   Sex is nearly balanced (SMD 0.09).
 * **Low support** shows a similar list, but with relatively more weight on
-  SES and race: sleep (0.46), marital status, income, depression, and
+  SES and race: sleep (0.47), marital status, income, depression, and
   education and race (about 0.3; Black non-Hispanic 17% vs 11%), while age
   matters less.
 
@@ -1129,6 +1217,7 @@ at how distress changes across its values. Three questions:
    linear on.
 3. **Sleep** looked U-shaped in Section 9; single-hour estimates show where
    the minimum is and whether the CDC groups (<=5, 6, 7-8, >=9 h) capture it.
+   (The grouping used throughout this document already reflects the answer.)
 
 All estimates are weighted and restricted to the analysis domain; the CI on
 the log-odds scale uses the delta method, $\text{SE}(\text{logit}\,\hat p) =
@@ -1202,6 +1291,38 @@ wrong. Both items should therefore be kept as **categories** (five levels, or
 the three-level `lonely3` / `support3` versions when cells are small), not as
 1-5 scores.
 
+**Is the support dip at "Never" real?** "Rarely" and "Never" are the two
+smallest support levels (each about 4-5% of the domain, weighted and
+unweighted), so the drop could be noise. Their CIs in Section 9 can be
+compared by eye, but the two estimates are correlated through the design, so
+we estimate the difference directly, with its linearisation variance.
+
+```{r support-never}
+d_rarely <- dom_inf(des, "fmd", eda$analysis_domain & eda$support %in% "Rarely")
+d_never  <- dom_inf(des, "fmd", eda$analysis_domain & eda$support %in% "Never")
+never_diff <- d_never$est - d_rarely$est
+never_se   <- sqrt(lin_var(d_never$z - d_rarely$z, des))
+support_never <- tibble(
+  rarely_n = d_rarely$n, never_n = d_never$n,
+  fmd_rarely = 100 * d_rarely$est, fmd_never = 100 * d_never$est,
+  diff_pp = 100 * never_diff,
+  lo = 100 * (never_diff - 1.96 * never_se), hi = 100 * (never_diff + 1.96 * never_se),
+  p = 2 * pnorm(-abs(never_diff / never_se)))
+kable(support_never, digits = c(0, 0, 1, 1, 1, 1, 1, 4),
+      col.names = c("n Rarely", "n Never", "FMD % Rarely", "FMD % Never",
+                    "Never - Rarely (pp)", "95% CI lo", "95% CI hi", "p"),
+      caption = "FMD for support 'Never' vs 'Rarely' (weighted, analysis domain)")
+```
+
+The dip is not noise: FMD is
+`r sprintf("%.0f", abs(support_never$diff_pp))` points lower for "Never" than
+for "Rarely" (95% CI `r sprintf("%.0f", abs(support_never$hi))` to
+`r sprintf("%.0f", abs(support_never$lo))` points), and the single-level CIs
+in Section 9 do not overlap. What it means is less clear. The heatmap in
+Section 9 suggests that part of the "Never" group is not lonely and may not
+want support, but this crude contrast is not adjusted for anything, so it
+supports keeping support as categories rather than any interpretation.
+
 ```{r shape-sleep, fig.height = 3}
 sleep_curve <- svy_mean_by(des, "fmd", "sleep_hours",
                            domain = eda$analysis_domain & eda$sleep_hours %in% 3:12) %>%
@@ -1222,9 +1343,9 @@ The U-shape is confirmed. FMD is lowest at 7-8 hours (10-11%) and rises
 steeply below that (20% at 6 h, 34% at 5 h, over 40% at 3-4 h). On the long
 side, 9 hours (12%) is close to the minimum, but 10 or more hours is clearly
 worse (about 21% at 10 h). The CDC group ">=9 h" therefore mixes a low-risk
-9-hour group with a high-risk 10+ hour group. Separating ">=10 h" from 9 h
-would describe the long-sleep end better. Very long sleep is also likely to
-reflect illness or depression rather than cause distress.
+9-hour group with a high-risk 10+ hour group, so `sleep_group` in this
+document keeps 9 h and >=10 h as separate levels (Section 4). Very long sleep
+may also reflect illness or depression rather than lead to distress.
 
 # Does the Loneliness Gradient Differ Between Groups?
 
@@ -1296,27 +1417,116 @@ kable(em_summary, digits = 1,
       caption = "Loneliness gradient within subgroups (weighted)")
 ```
 
+**How sure are these differences?** The effective sample size is only about
+`r format(round(weight_diag$effective_n, -2), big.mark = ",")` (Section 9),
+and some cells are small (e.g. about 400 often-lonely respondents with income
+\$100k+). So before reading the odds ratios we add design-based 95% CIs and
+test whether the log odds ratios are equal across the groups of each
+modifier. The log OR in a group is
+$\text{logit}(\hat p_{\text{often}}) - \text{logit}(\hat p_{\text{rarely}})$;
+its linearisation values are $z_{\text{often}}/\{\hat p_{\text{often}}(1-\hat
+p_{\text{often}})\} - z_{\text{rarely}}/\{\hat p_{\text{rarely}}(1-\hat
+p_{\text{rarely}})\}$, and `lin_cov()` gives the covariance matrix of the log
+ORs of all groups. The homogeneity test is a Wald test of "all log ORs
+equal" ($\chi^2$, groups - 1 df). For the ordered modifiers (age, and income
+without "Missing") we also test a linear trend in the log OR across groups.
+These are crude (unadjusted) ORs, so the tests describe the data; they are
+not the final interaction tests, which will come from the adjusted models.
+
+```{r em-test}
+em_lor <- function(modifier) {
+  g <- eda[[modifier]]
+  parts <- lapply(levels(g), function(lv) {
+    in_g  <- eda$analysis_domain & g %in% lv
+    often <- dom_inf(des, "fmd", in_g & eda$lonely3 %in% "Always/Usually")
+    rare  <- dom_inf(des, "fmd", in_g & eda$lonely3 %in% "Rarely/Never")
+    list(lor = qlogis(often$est) - qlogis(rare$est),
+         z = often$z / (often$est * (1 - often$est)) -
+             rare$z / (rare$est * (1 - rare$est)))
+  })
+  theta <- sapply(parts, `[[`, "lor")
+  V <- lin_cov(sapply(parts, `[[`, "z"), des)
+  list(modifier = modifier, group = levels(g), theta = theta, V = V)
+}
+
+# "= 0.26" or "< 0.001", for inline text
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", sprintf("%.3f", p)))
+
+wald_equal <- function(theta, V) {                 # H0: all log ORs equal
+  C <- cbind(-1, diag(length(theta) - 1))
+  dlt <- C %*% theta
+  stat <- drop(t(dlt) %*% solve(C %*% V %*% t(C)) %*% dlt)
+  c(stat = stat, df = nrow(C), p = pchisq(stat, nrow(C), lower.tail = FALSE))
+}
+wald_trend <- function(theta, V) {                 # H0: no linear trend in log OR
+  s <- seq_along(theta) - mean(seq_along(theta))
+  stat <- sum(s * theta)^2 / drop(t(s) %*% V %*% s)
+  c(stat = stat, df = 1, p = pchisq(stat, 1, lower.tail = FALSE))
+}
+
+em_lors <- lapply(c("sex", "age3", "income4"), em_lor)
+
+em_ci <- bind_rows(lapply(em_lors, function(r) {
+  se <- sqrt(diag(r$V))
+  tibble(modifier = r$modifier, group = r$group, odds_ratio = exp(r$theta),
+         or_lo = exp(r$theta - 1.96 * se), or_hi = exp(r$theta + 1.96 * se))
+}))
+em_summary <- em_summary %>%
+  left_join(em_ci %>% select(-odds_ratio), by = c("modifier", "group"))
+
+inc <- em_lors[[3]]; ord <- inc$group != "Missing"   # ordered income groups only
+em_tests <- bind_rows(
+  c(test = "Sex: equal ORs", wald_equal(em_lors[[1]]$theta, em_lors[[1]]$V)),
+  c(test = "Age: equal ORs", wald_equal(em_lors[[2]]$theta, em_lors[[2]]$V)),
+  c(test = "Age: linear trend", wald_trend(em_lors[[2]]$theta, em_lors[[2]]$V)),
+  c(test = "Income (4 reported groups): equal ORs",
+    wald_equal(inc$theta[ord], inc$V[ord, ord])),
+  c(test = "Income (4 reported groups): linear trend",
+    wald_trend(inc$theta[ord], inc$V[ord, ord]))
+) %>% mutate(across(c(stat, df, p), as.numeric))
+
+kable(em_ci %>% transmute(modifier, group,
+                          `OR (95% CI)` = sprintf("%.1f (%.1f-%.1f)", odds_ratio, or_lo, or_hi)),
+      caption = "Crude odds ratio, often vs rarely lonely, with design-based 95% CI")
+kable(em_tests, digits = c(0, 2, 0, 4),
+      col.names = c("Test", "Wald chi-square", "df", "p"),
+      caption = "Wald tests for differences in the log OR between groups")
+```
+
 Loneliness is strongly associated with distress in **every** subgroup: FMD is
 5-10 times higher among the most lonely than among the least lonely. How
 much the gradient differs depends on the scale:
 
 * **Sex**: women have higher FMD at every loneliness level, and the absolute
   gap is larger in women (52 vs 44 points). The odds ratios, however, are
-  almost the same (about 14-15). On the logistic scale there is **little
+  almost the same (about 14-15), with largely overlapping CIs (Wald
+  p `r fmt_p(em_tests$p[1])`). On the logistic scale there is **no
   evidence of modification by sex**.
 * **Age**: the gradient is weaker in adults 65+ (32 points, OR about 11) than
   in 18-39 year olds (53 points, OR about 15), because fewer lonely older adults
-  report distress (37% vs 63%). This is a **moderate** difference and worth
-  testing.
+  report distress (37% vs 63%). The CIs overlap widely, however, and neither
+  the test of equal ORs (p `r fmt_p(em_tests$p[2])`) nor the trend
+  test (p `r fmt_p(em_tests$p[3])`) is significant. The age
+  difference may be real but is **not established** by these data; it stays a
+  secondary candidate.
 * **Income**: on the absolute scale the lines nearly overlap, but on the
   ratio and odds scales this is the clearest pattern. Among the *not lonely*, FMD falls
   with income (13% to 7%), but among the *often lonely* it is about the same
   (53-66%) at every income. The ratio therefore grows from about 4 in the
-  lowest income group to about 10 in the highest, and the odds ratio roughly
-  triples. Put differently, higher income protects against distress mainly
-  for people who are not lonely. **Loneliness x income** is the strongest
-  candidate interaction, followed by loneliness x age. The CI for lonely
-  high-income adults is wide (n = 400), so this needs a formal test.
+  lowest income group to about 10 in the highest, and the odds ratio rises
+  from `r sprintf("%.1f", em_ci$odds_ratio[em_ci$group == "<$25k"])`
+  (95% CI `r sprintf("%.1f-%.1f", em_ci$or_lo[em_ci$group == "<$25k"], em_ci$or_hi[em_ci$group == "<$25k"])`)
+  to `r sprintf("%.1f", em_ci$odds_ratio[em_ci$group == "$100k+"])`
+  (`r sprintf("%.1f-%.1f", em_ci$or_lo[em_ci$group == "$100k+"], em_ci$or_hi[em_ci$group == "$100k+"])`).
+  The CI for the top group is wide, as expected with about 400 often-lonely
+  respondents, but the CIs of the lowest and highest groups do not overlap,
+  and both the test of equal ORs across the four reported income groups
+  (p `r fmt_p(em_tests$p[4])`) and the trend test
+  (p `r fmt_p(em_tests$p[5])`) are clearly significant. Put
+  differently, higher income is associated with lower FMD mainly among
+  people who are not lonely. **Loneliness x income** is the strongest
+  candidate interaction; whether it remains after adjustment for the other
+  covariates has to be tested in the models.
 
 # Sparse Categories
 
@@ -1424,6 +1634,81 @@ differences in how the questions are understood or answered in the
 territories. Implications: state should be accounted for when pooling,
 and results should be checked with the two territories excluded.
 
+## The 14 states vs all 19 module states
+
+**Why.** Section 3 restricted the main analysis to the 14 states in which no
+questionnaire version is blank. The five other states (Kansas, Maine,
+Massachusetts, Nebraska, Utah) answered the module on versions 1-2. A planned
+sensitivity analysis adds them, so we check now whether they differ in the
+outcome or the main exposure. If the distributions are similar, the
+restriction mostly costs sample size; if not, the restriction also changes
+the population the results describe. In the five states we use the
+respondents who answered and the standard weight `_LLCPWT`. Version 0
+respondents (1-4% of each state's sample) carry no module data, so these
+estimates leave out a small part of each state's population.
+
+```{r states-19, fig.height = 3.4}
+other5 <- state_tab$`_STATE`[!state_tab$all_versions]
+answered <- !is.na(eda$lonely) & !is.na(eda$support)
+pops <- list("14 states (main)" = eda$sdoh_state & answered,
+             "5 other states"   = eda$state %in% other5 & answered,
+             "All 19 states"    = (eda$sdoh_state | eda$state %in% other5) & answered)
+
+for (lv in levels(eda$lonely)) eda[[paste0("lonely_is_", lv)]] <- as.integer(eda$lonely == lv)
+des$data <- eda
+
+comp19 <- bind_rows(lapply(names(pops), function(p) {
+  bind_rows(
+    svy_mean_by(des, "fmd", domain = pops[[p]]) %>%
+      mutate(measure = "FMD", level = "14+ days"),
+    bind_rows(lapply(levels(eda$lonely), function(lv)
+      svy_mean_by(des, paste0("lonely_is_", lv), domain = pops[[p]]) %>%
+        mutate(level = lv))) %>%
+      mutate(measure = "Feels lonely")
+  ) %>% mutate(population = p)
+})) %>%
+  mutate(population = factor(population, names(pops)),
+         measure = factor(measure, c("FMD", "Feels lonely")),
+         level = factor(level, rev(c("14+ days", levels(eda$lonely)))))
+
+kable(comp19 %>%
+        transmute(measure, level, population,
+                  pct = sprintf("%.1f (%.1f-%.1f)", 100 * est, 100 * lo, 100 * hi)) %>%
+        pivot_wider(names_from = population, values_from = pct) %>%
+        arrange(measure, desc(level)),
+      caption = "Weighted % (95% CI): FMD and loneliness, 14 vs 5 vs 19 states")
+kable(tibble(population = names(pops), n_answered = sapply(pops, sum)),
+      format.args = list(big.mark = ","), caption = "Respondents who answered both items")
+
+ggplot(comp19, aes(100 * est, level, colour = population)) +
+  geom_errorbarh(aes(xmin = 100 * lo, xmax = 100 * hi), height = 0,
+                 position = position_dodge(width = 0.6)) +
+  geom_point(size = 1.6, position = position_dodge(width = 0.6)) +
+  facet_wrap(~ measure, scales = "free", ncol = 2) +
+  scale_colour_manual(values = c("steelblue", "#D73027", "grey40")) +
+  labs(x = "Weighted % (95% CI)", y = NULL, colour = NULL,
+       title = "Outcome and exposure: 14 main states vs all 19 module states") +
+  theme_minimal() + theme(legend.position = "top", panel.grid.minor = element_blank())
+
+fmd14 <- comp19 %>% filter(measure == "FMD", population == "14 states (main)")
+fmd5  <- comp19 %>% filter(measure == "FMD", population == "5 other states")
+fmd19 <- comp19 %>% filter(measure == "FMD", population == "All 19 states")
+```
+
+The five states add `r format(sum(pops[[2]]), big.mark = ",")` respondents
+who answered the module, two thirds as many again as the main population.
+Their FMD prevalence is about one point lower
+(`r sprintf("%.1f%%", 100 * fmd5$est)` vs `r sprintf("%.1f%%", 100 * fmd14$est)`,
+CIs overlap only slightly), so pooling all 19 states moves the FMD estimate only from
+`r sprintf("%.1f%%", 100 * fmd14$est)` to `r sprintf("%.1f%%", 100 * fmd19$est)`.
+Frequent loneliness ("Always" or "Usually") is also similar (about 7% vs 8%).
+The clearest difference is at the low end of the scale: in the five states
+more respondents say "Rarely" and fewer say "Never" (about 35% vs 30% and 34%
+vs 39%). Adding the five states would therefore change the reference
+category of loneliness somewhat, but not the outcome or the high-loneliness
+groups. This supports running the 19-state analysis as a sensitivity check
+(with state in the model), and keeping the 14 states as the main population.
+
 # Summary and Implications
 
 What the data show, and what each finding means for the analysis that
@@ -1433,10 +1718,14 @@ follows:
    and heaped at 5, 10, ..., 30, so the binary `fmd` (14+ days) is the
    outcome.
 2. **Population.** The analysis population is the 14 states/territories
-   (including Guam and Puerto Rico) that fielded the SDOH module on their
-   whole sample: about 76,000 respondents, of whom
+   (including Guam and Puerto Rico) in which every questionnaire version has
+   SDOH module responses: about 76,000 respondents, of whom
    `r format(sum(eda$analysis_domain), big.mark = ",")` answered both items.
-   Results apply to these jurisdictions, not to the whole U.S.
+   In five further states version 0 is blank; adding them (all 19 states)
+   barely changes FMD (`r sprintf("%.1f%%", 100 * fmd14$est)` vs
+   `r sprintf("%.1f%%", 100 * fmd19$est)`) or frequent loneliness and is a
+   sensitivity analysis. Results apply to these jurisdictions, not to the
+   whole U.S.
 3. **Weights.** Weighting is essential, because it shifts the sample toward
    younger and more diverse adults. It is also costly: the Kish design effect
    is `r sprintf("%.1f", kish_deff)`, so the effective sample size is about
@@ -1445,29 +1734,40 @@ follows:
 4. **Missing data.** The SDOH items are missing mostly by design (the state
    did not field the module) and otherwise because of break-offs. Respondents
    with missing SDOH items, income or sleep differ in demographics and SES,
-   not in mental health. Income keeps a "Missing" level; Georgia is missing
+   not in mental health. This is consistent with, but cannot confirm, missing
+   at random given the covariates. Income keeps a "Missing" level; Georgia is missing
    half its sleep data.
 5. **Exposures.** Loneliness has the steepest crude gradient (about 7% to 62%
-   FMD). Support is strong but non-monotone ("Never" lower than "Rarely").
+   FMD). Support is strong but non-monotone: "Never" is
+   `r sprintf("%.0f", abs(support_never$diff_pp))` points lower than "Rarely"
+   (95% CI `r sprintf("%.0f", abs(support_never$hi))`-`r sprintf("%.0f", abs(support_never$lo))`),
+   so the dip is not noise, although its meaning is unclear.
    The two items are only moderately related (Cramér's V = 0.26) and are most
    informative together. Neither is linear on the log-odds scale, so both
    should be treated as **categories**, not 1-5 scores.
 6. **Confounding.** Lonely and poorly supported adults differ markedly on
    marital status, income, employment, education, race, age, sleep and
-   physical health (|SMD| 0.2-0.6). Crude gradients therefore overstate the
-   role of loneliness, and all these variables need to be taken into
+   physical health (|SMD| 0.2-0.6). Crude gradients may therefore partly
+   reflect confounding, and all these variables need to be taken into
    account. **Depression diagnosis** (V = 0.38 with FMD) and, to a lesser
    extent, physical health and sleep may lie on the pathway from loneliness
    to distress. Results should be shown with and without them.
 7. **Functional form.** Age has a plateau-then-decline shape (flat to the
    early 40s, then falling to about 8% at 70+), so it should be entered as
    groups or a spline. Sleep
-   is U-shaped with the minimum at 7-8 h, and 10+ h is worse than 9 h.
+   is U-shaped with the minimum at 7-8 h, and 10+ h is worse than 9 h, so
+   `sleep_group` keeps 9 h and >=10 h apart.
 8. **Effect modification.** The loneliness gradient is large in every
-   subgroup. On the odds-ratio scale it hardly differs by sex, is somewhat
-   weaker at 65+, and is clearly **stronger at higher income** (higher income
-   protects mainly people who are not lonely). The interactions to examine
-   are loneliness x income, loneliness x age, and loneliness x support.
+   subgroup. On the odds-ratio scale it does not differ by sex
+   (p `r fmt_p(em_tests$p[1])`) and is somewhat weaker at 65+, but
+   the age difference is within the noise (p `r fmt_p(em_tests$p[2])`).
+   It is clearly **stronger at higher income** (crude OR
+   `r sprintf("%.1f", em_ci$odds_ratio[em_ci$group == "<$25k"])` to
+   `r sprintf("%.1f", em_ci$odds_ratio[em_ci$group == "$100k+"])`, trend
+   p `r fmt_p(em_tests$p[5])`): higher income is associated with
+   lower FMD mainly among people who are not lonely. The interactions to
+   examine in the adjusted models are loneliness x income (main candidate),
+   loneliness x support, and loneliness x age (secondary).
 9. **Sparse cells.** All single-variable levels have at least
    `r min(sparse_tab$events)` events. Several 5 x 5 loneliness x support cells
    do not, so the 3-level versions should be used whenever the items are
@@ -1476,6 +1776,9 @@ follows:
     this variation is unrelated to state-level loneliness. Puerto Rico and Guam
     stand out (low FMD, high loneliness in Puerto Rico). State should be
     accounted for, with a check excluding the territories.
-11. **Computation.** The vectorised linearisation estimator (verified
-    against `survey`) makes all the design-based domain estimates above
-    practical on the 356,000-record file.
+11. **Computation.** The vectorised linearisation estimator agrees with
+    `survey` to machine precision, also on the full design with the
+    14-state domain, where it was about `r round(t_survey / t_fast)` times
+    faster (`r sprintf("%.1f", t_fast)` s vs `r sprintf("%.0f", t_survey)` s for
+    five domain means). This makes the hundreds of design-based domain
+    estimates and contrasts above practical on the 356,000-record file.
