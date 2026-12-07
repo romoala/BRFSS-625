@@ -1,0 +1,1881 @@
+---
+title: "BRFSS 2025 - Models"
+subtitle: "Loneliness, emotional support and frequent mental distress"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 6.5
+    fig_height: 4
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "85%")
+library(haven)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(survey)
+library(here)
+library(knitr)
+library(forcats)
+library(splines)
+options(knitr.kable.NA = "", survey.lonely.psu = "adjust")
+```
+
+**Logic of this document.** `EDA.Rmd` described the data and fixed the
+analysis population, the coding of every variable and the list of questions
+for the models. This document fits the models. (1) It rebuilds exactly the
+same data as the EDA. (2) It implements a design-based regression with the
+same linearisation variance as the EDA estimates and checks it against
+`survey::svyglm()`. (3) The **primary analysis** estimates adjusted
+prevalence ratios (APRs) and adjusted predicted prevalences. (4) The
+**secondary analysis** estimates odds ratios (ORs) from logistic regression.
+(5) Effect modification is examined on both the multiplicative and the
+additive scale, with both working models. (6) Sensitivity analyses vary the
+population, the exposure coding and the covariates, and multiple imputation
+replaces complete cases. Section 2 also validates the estimator against the
+survey package and checks the linearisation with a jackknife. The final
+chunk exports small result tables for `report/full_report.Rmd`. All results are associations in cross-sectional
+data; nothing here identifies the direction of the relationship.
+
+# Data and Analysis Sample
+
+**Why.** Reusing the EDA code, rather than copying it, guarantees that the
+models use the same population, recodes and design as the EDA. The chunks are
+read from `EDA.Rmd` by their labels and run here without printing.
+
+```{r reuse-eda, include=FALSE}
+# Extract the R chunks of EDA.Rmd into a script with "## ---- label" markers
+# (knitr::purl cannot be called while this document is being knitted)
+eda_lines <- readLines(here("analysis", "EDA.Rmd"))
+starts <- grep("^```\\{r", eda_lines)
+ends   <- grep("^```\\s*$", eda_lines)
+eda_code <- unlist(lapply(starts, function(s) {
+  e <- min(ends[ends > s])
+  label <- sub("^```\\{r[ ,]*([^ ,}]+).*$", "\\1", eda_lines[s])
+  c(paste("## ----", label), if (e > s + 1) eda_lines[(s + 1):(e - 1)])
+}))
+knitr::read_chunk(lines = eda_code)
+```
+
+```{r prepare, include=FALSE}
+<<read>>
+<<select>>
+<<clean>>
+<<sdoh-reason>>
+<<sdoh-states>>
+<<recode>>
+<<svy-fast>>
+```
+
+```{r sample}
+# Reference levels: least lonely, best supported
+eda <- eda %>%
+  mutate(analysis_domain = sdoh_state & !is.na(lonely) & !is.na(support),
+         lonely_m  = factor(lonely3, levels = c("Rarely/Never", "Sometimes", "Always/Usually")),
+         support_m = factor(support3, levels = c("Always/Usually", "Sometimes", "Rarely/Never")),
+         state_f   = factor(state))
+des <- make_design(eda)                           # design on the FULL file
+dom <- eda$analysis_domain
+stopifnot(sum(dom) == 63612)
+
+covars  <- c("age_group", "sex", "race", "education", "income", "employment",
+             "marital", "state_f")
+mediators <- c("depression", "phys_group", "sleep_group", "exercise")
+
+cc_main <- dom & complete.cases(eda[, c("fmd", "lonely_m", "support_m", covars)])
+cc_med  <- cc_main & complete.cases(eda[, mediators])
+dom_fmd <- dom & !is.na(eda$fmd)
+sample_steps <- tibble(
+  step = c("Respondents in the 14 jurisdictions",
+           "Analysis domain: answered both module items",
+           "+ non-missing FMD",
+           "+ complete M1 covariates",
+           "+ complete possible mediators"),
+  n = c(sum(eda$sdoh_state), sum(dom), sum(dom_fmd), sum(cc_main), sum(cc_med)),
+  fmd_events = c(sum(eda$fmd[eda$sdoh_state], na.rm = TRUE), sum(eda$fmd[dom], na.rm = TRUE),
+                 sum(eda$fmd[dom_fmd]), sum(eda$fmd[cc_main]), sum(eda$fmd[cc_med])),
+  used_for = c("", "domain for the design (descriptive margins in EDA)", "",
+               "M0, M1 (main model), M3, logistic l0/l1", "M2, and M1 refitted for comparison"))
+kable(sample_steps, format.args = list(big.mark = ","), caption = "How the analysis sample is formed")
+miss_vars <- colSums(is.na(eda[dom, c("fmd", covars, mediators)]))
+kable(tibble(variable = names(miss_vars), missing = miss_vars) %>% filter(missing > 0),
+      format.args = list(big.mark = ","), caption = "Missing values in the domain, by variable")
+```
+
+The models use complete cases. Requiring all M1 covariates keeps
+`r format(sum(cc_main), big.mark = ",")` of the
+`r format(sum(dom), big.mark = ",")` domain respondents
+(`r sprintf("%.0f%%", 100 * sum(cc_main) / sum(dom))`); the largest losses are
+the outcome itself and race (about 950 each). Income does not lose anyone
+because "Missing" is a level. M2 loses another
+`r format(sum(cc_main) - sum(cc_med), big.mark = ",")` respondents, mostly
+through missing sleep (largely Georgia, EDA Section 8), so M2 is also compared
+with M1 refitted on the M2 sample.
+
+**Reading the sample table.** Each row keeps the respondents of the row
+above who also meet one more condition (the code above: `dom`, `dom_fmd`,
+`cc_main`, `cc_med`).
+
+* *Respondents $\to$ domain.* The domain (`analysis_domain`) is
+  `sdoh_state & !is.na(lonely) & !is.na(support)`. The first condition picks
+  the 14 jurisdictions in which every questionnaire version has module
+  responses (`state_tab$all_versions`, EDA Section 3). Within them, everyone
+  was meant to be asked, so the
+  `r format(sum(eda$sdoh_state) - sum(dom), big.mark = ",")` respondents
+  dropped here are **individual non-response**: the interview ended before the
+  module, or the answer was don't know or refused.
+* *Domain $\to$ non-missing FMD $\to$ complete M1 covariates.* The domain loses
+  `r format(sum(dom) - sum(dom_fmd), big.mark = ",")` respondents with
+  missing `_MENT14D`, then
+  `r format(sum(dom_fmd) - sum(cc_main), big.mark = ",")` with missing race,
+  education, employment or marital status (some respondents miss more than
+  one). The result, **`r format(sum(cc_main), big.mark = ",")` respondents, is
+  the main-model sample**. M0, M1, the interaction models and the logistic
+  models all use it, so their differences are never due to a change of sample.
+* *Complete possible mediators.* M2 needs depression, physical health, sleep
+  and exercise as well, which leaves
+  `r format(sum(cc_med), big.mark = ",")`. Missing sleep accounts for most of
+  this loss.
+
+**The 14 jurisdictions and the 19-state check.** The five other module
+states (Kansas, Maine, Massachusetts, Nebraska, Utah) have a different kind of
+gap: **version-level blanks**. Their questionnaire version 0 has no module
+answers at all (138-445 respondents per state), so those respondents are
+missing by design, not because they declined. Restricting the main analysis
+to the 14 jurisdictions means module missingness never depends on the version
+a respondent received. The "All 19 states" sensitivity analysis (Section 5)
+adds the answering respondents of the five states. It tests whether this
+restriction changes the estimates: the loneliness APR is 3.83 there vs 3.91
+in the main model. It does not repair the blank version, whose respondents
+remain absent.
+
+# Design-Based Regression
+
+**Why.** A design-based GLM estimates the coefficients by weighted
+regression on the domain and their variance by linearisation: each
+respondent's influence on the coefficients is
+$z_i = A^{-1} w_i x_i (y_i - \hat\mu_i)$ inside the domain and 0 outside,
+with $A = \sum w_i v_i x_i x_i^\top$, and the variance is computed from these
+$z_i$ over the full design (strata, PSUs) exactly like the means in the EDA
+(`lin_cov()`). This is the method of `svyglm()` (Binder, 1983). We write it
+ourselves for two reasons. First, the predicted prevalences and their
+contrasts in Sections 3-5 need these influence values, combined with a
+margin-specific term. `svyglm()` returns the coefficient part only on request
+(`influence = TRUE`; used in the check below) and does not compute the margin
+part. Second, every model, margin and sensitivity analysis is then one
+function call.
+
+**Where each design element enters.** The three design variables play
+different roles.
+
+* *Weight* (`_LLCPWT`, `des$w`). It enters the **point estimates**: the
+  coefficients solve weighted estimating equations (`glm(..., weights = .w)`),
+  and the predictive margins are weighted averages. Without it the estimates
+  would describe the respondents rather than the adult population of the 14
+  jurisdictions.
+* *Strata and PSU* (`_STSTR`, `_PSU`, `des$str_f`, `des$psu_id`). They enter
+  **only the variance**. In 2025 every BRFSS respondent is its own PSU
+  (356,158 PSUs in 2,090 strata, EDA Section 9), so in practice the design
+  variance compares respondents within the same stratum rather than within
+  clusters.
+* *Domain.* The design is built on the full file. Respondents outside the
+  domain contribute an influence value of 0 but keep their strata in the
+  variance calculation, as `subset()` on a `svydesign` object does.
+
+```{r glm-fast}
+# Design-based GLM for a domain. family "poisson" (log link) -> prevalence
+# ratios; "binomial" (logit link) -> odds ratios.
+svy_glm_fast <- function(formula, des, domain, family = c("poisson", "binomial")) {
+  family <- match.arg(family)
+  d   <- des$data
+  ok  <- domain & complete.cases(d[, all.vars(formula)])
+  w   <- des$w[ok]
+  fam <- if (family == "poisson") quasipoisson(link = "log") else quasibinomial()
+  dd  <- d[ok, ]; dd$.w <- w / mean(w)            # rescaling does not change estimates
+  fit <- suppressWarnings(glm(formula, data = dd, weights = .w, family = fam))
+  keep <- !is.na(coef(fit))
+  X   <- model.matrix(fit)[, keep, drop = FALSE]
+  b   <- coef(fit)[keep]
+  eta <- drop(X %*% b); mu <- fam$linkinv(eta); y <- fit$y
+  v   <- if (family == "poisson") mu else mu * (1 - mu)
+  Ainv <- solve(crossprod(X, X * (w * v)))
+  Z   <- matrix(0, nrow(d), ncol(X))
+  Z[ok, ] <- (X * (w * (y - mu))) %*% Ainv        # influence on the coefficients
+  V   <- lin_cov(Z, des); dimnames(V) <- list(names(b), names(b))
+  list(fit = fit, coef = b, vcov = V, Z = Z, ok = ok, fam = fam, family = family,
+       n = sum(ok), events = sum(y), max_fitted = max(mu))
+}
+
+# Predictive margins: mean predicted prevalence (within `sub`) if everybody
+# had `var` = each level; returns the margins and their influence values
+svy_margins <- function(m, des, var, levels, sub = TRUE) {
+  d <- des$data; sel <- m$ok & sub; w <- des$w; W <- sum(w[sel])
+  tt <- delete.response(terms(m$fit))
+  res <- lapply(levels, function(lv) {
+    nd <- d[sel, ]; nd[[var]] <- factor(lv, levels = levels(d[[var]]))
+    X  <- model.matrix(tt, model.frame(tt, nd, xlev = m$fit$xlevels))[, names(m$coef),
+                                                                        drop = FALSE]
+    eta <- drop(X %*% m$coef); p <- m$fam$linkinv(eta)
+    pm  <- sum(w[sel] * p) / W
+    g   <- colSums(X * (w[sel] * m$fam$mu.eta(eta))) / W      # d margin / d beta
+    z   <- numeric(nrow(d)); z[sel] <- w[sel] * (p - pm) / W
+    list(pm = pm, z = z + drop(m$Z %*% g))
+  })
+  list(level = levels, pm = sapply(res, `[[`, "pm"), Z = sapply(res, `[[`, "z"))
+}
+
+# Ratio (log scale) and difference between margins k and reference r
+margin_contrasts <- function(mg, des, ref = 1) {
+  V  <- lin_cov(mg$Z, des)
+  bind_rows(lapply(seq_along(mg$level)[-ref], function(k) {
+    a <- c(-1 / mg$pm[ref], 1 / mg$pm[k]); i <- c(ref, k)
+    se_lr <- sqrt(drop(t(a) %*% V[i, i] %*% a))
+    se_d  <- sqrt(V[k, k] + V[ref, ref] - 2 * V[k, ref])
+    lr <- log(mg$pm[k] / mg$pm[ref]); df <- mg$pm[k] - mg$pm[ref]
+    tibble(level = mg$level[k], ratio = exp(lr), ratio_lo = exp(lr - 1.96 * se_lr),
+           ratio_hi = exp(lr + 1.96 * se_lr), diff_pp = 100 * df,
+           diff_lo = 100 * (df - 1.96 * se_d), diff_hi = 100 * (df + 1.96 * se_d))
+  }))
+}
+
+# Exponentiated coefficients with 95% CI
+exp_tab <- function(m, pattern) {
+  i <- grep(pattern, names(m$coef)); se <- sqrt(diag(m$vcov))[i]
+  tibble(term = names(m$coef)[i], est = exp(m$coef[i]),
+         lo = exp(m$coef[i] - 1.96 * se), hi = exp(m$coef[i] + 1.96 * se))
+}
+
+# Wald chi-square test that the coefficients matching `pattern` are all 0
+wald <- function(m, pattern) {
+  i <- grep(pattern, names(m$coef))
+  stat <- drop(t(m$coef[i]) %*% solve(m$vcov[i, i]) %*% m$coef[i])
+  c(stat = stat, df = length(i), p = pchisq(stat, length(i), lower.tail = FALSE))
+}
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", sprintf("%.3f", p)))
+p_tab <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+fmt_ci <- function(e, l, h, d = 2) sprintf(paste0("%.", d, "f (%.", d, "f-%.", d, "f)"), e, l, h)
+```
+
+**What the estimator does, step by step.** `svy_glm_fast()` runs these
+steps.
+
+1. *Fit.* It fits an ordinary weighted `glm()` on the domain respondents with
+   complete data (`ok`). Aliased columns are dropped (`keep`). M1 contains
+   all 50 levels of `state_f`, and its reference level (state code 1) is not
+   among the 14 jurisdictions, so `glm()` drops one in-sample state dummy and
+   that state becomes the effective reference. Only the state coefficients
+   change meaning; none of them is reported.
+2. *Influence on the coefficients.* For each respondent it computes
+   $z_i = A^{-1} w_i x_i (y_i - \hat\mu_i)$, and $z_i = 0$ outside the
+   domain.
+3. *Design variance.* `lin_cov(Z, des)` sums the $z_i$ within each PSU,
+   centres the PSU totals at their stratum mean (single-PSU strata at the
+   overall mean), multiplies by $n_h/(n_h-1)$ and takes the cross-product.
+   This gives the full covariance matrix of $\hat\beta$.
+
+For a predictive margin, `svy_margins()` adds, for each respondent, the
+deviation of their own prediction from the margin to $Z$ times the margin's
+gradient with respect to $\beta$. The resulting margin influence values go
+through the same `lin_cov()`. `margin_contrasts()` then computes the ratio
+(log scale) and the difference of two margins with their covariance.
+
+```{r glm-validate}
+# (a) Three small SDOH jurisdictions, both families, against svyglm
+small <- filter(eda, state %in% c(10, 56, 66))           # Delaware, Wyoming, Guam
+des_small <- make_design(small)
+f_small <- fmd ~ lonely_m + support_m + age_group + sex + income4
+sd_small <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE,
+                      data = small)
+check_small <- bind_rows(lapply(c("poisson", "binomial"), function(fam) {
+  mine <- svy_glm_fast(f_small, des_small, small$analysis_domain, fam)
+  ref  <- svyglm(f_small, design = subset(sd_small, analysis_domain),
+                 family = if (fam == "poisson") quasipoisson() else quasibinomial())
+  tibble(family = fam,
+         max_rel_diff_coef = max(abs(coef(ref) / mine$coef - 1)),
+         max_rel_diff_se   = max(abs(sqrt(diag(vcov(ref))) / sqrt(diag(mine$vcov)) - 1)))
+}))
+
+# (b) Main Poisson model on the full design, with timing
+f_m1 <- as.formula(paste("fmd ~ lonely_m + support_m +", paste(covars, collapse = " + ")))
+t_fast <- system.time(m1_check <- svy_glm_fast(f_m1, des, dom, "poisson"))[["elapsed"]]
+t_svy  <- system.time({
+  sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE,
+                       data = eda)
+  ref_full <- svyglm(f_m1, design = subset(sd_full, analysis_domain),
+                     family = quasipoisson())
+})[["elapsed"]]
+check_full <- tibble(family = "poisson (full design, M1)",
+                     max_rel_diff_coef = max(abs(coef(ref_full) / m1_check$coef - 1)),
+                     max_rel_diff_se = max(abs(sqrt(diag(vcov(ref_full))) /
+                                                 sqrt(diag(m1_check$vcov)) - 1)))
+rm(sd_full, ref_full); invisible(gc())
+kable(bind_rows(check_small, check_full), digits = 10,
+      caption = "Largest relative difference from svyglm (coefficients and SEs)")
+# Probable reason for SE agreement to ~1e-5 rather than 1e-15: svyglm takes the
+# information matrix from the last IRLS iteration, we from the converged
+# coefficients (not separately verified)
+stopifnot(all(bind_rows(check_small, check_full)[, -1] < 1e-4))
+```
+
+Our estimates agree with `svyglm()` to machine precision for the
+coefficients and to about $10^{-5}$ (relative) for the standard errors. A
+likely reason for the small SE difference is that `svyglm()` builds the
+information matrix from the last IRLS iteration and we build it from the
+converged coefficients; we have not verified this separately.
+
+**Timing.** Speed is *not* the main gain here. On the full design M1 took
+`r sprintf("%.1f", t_svy)` s with `svydesign()` + `svyglm()` and
+`r sprintf("%.1f", t_fast)` s with `svy_glm_fast()`. The comparison is not
+like for like. The `svyglm()` time **includes** creating the design object
+with `svydesign()`. The `svy_glm_fast()` time **excludes** `make_design()`,
+which runs once in the `sample` chunk and is reused by every model. The gain
+is that the influence values are available for the predictive margins and
+their contrasts, which are the main results below, and that each further fit
+of M1 takes under a second.
+
+```{r cache-key, include=FALSE}
+# Cached chunks below are recomputed when the EDA code, the estimator code or
+# the model specification changes
+cache_key <- digest::digest(list(
+  tools::md5sum(here("analysis", "EDA.Rmd")),
+  deparse(svy_glm_fast), deparse(svy_margins), deparse(margin_contrasts),
+  deparse(lin_cov), deparse(make_design), covars, mediators, sum(cc_main), sum(cc_med)))
+```
+
+```{r glm-validate-margins, cache = TRUE, cache.extra = cache_key}
+# (c) Full covariance matrices, standardized margins and their contrasts,
+#     against an independent computation: svyglm(influence = TRUE) for the
+#     coefficients and their influence functions, a numerical gradient of the
+#     margin, and survey::svyrecvar() for the design variance.
+f_sup <- update(f_m1, . ~ . + lonely_m:support_m)
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+sd_cc   <- subset(sd_full, cc_main)       # cc_main is found in the calling frame
+dat_cc  <- sd_cc$variables; w_cc <- weights(sd_cc)
+
+# Independent contrasts of lvls[-1] vs lvls[1] of `var`, within rows `sub_cc`
+ind_contrasts <- function(ref, var, lvls, sub_cc = rep(TRUE, nrow(dat_cc))) {
+  linkinv <- ref$family$linkinv
+  IF_b <- matrix(0, nrow(dat_cc), length(coef(ref)))
+  IF_b[match(rownames(model.frame(ref)), rownames(dat_cc)), ] <- attr(ref, "influence")
+  tt <- delete.response(terms(ref)); b0 <- coef(ref)
+  sel <- sub_cc; W <- sum(w_cc[sel])
+  Xl <- lapply(lvls, function(l) {
+    nd <- dat_cc[sel, ]; nd[[var]] <- factor(l, levels = levels(dat_cc[[var]]))
+    model.matrix(tt, model.frame(tt, nd, xlev = ref$xlevels))
+  })
+  marg <- function(b, X) sum(w_cc[sel] * linkinv(drop(X %*% b))) / W
+  pm <- sapply(Xl, marg, b = b0)
+  Zm <- sapply(seq_along(Xl), function(k) {
+    g <- sapply(seq_along(b0), function(j) {
+      e <- replace(numeric(length(b0)), j, 1e-6)
+      (marg(b0 + e, Xl[[k]]) - marg(b0 - e, Xl[[k]])) / 2e-6
+    })
+    z <- numeric(nrow(dat_cc)); z[sel] <- w_cc[sel] * (linkinv(drop(Xl[[k]] %*% b0)) - pm[k]) / W
+    z + drop(IF_b %*% g)
+  })
+  bind_rows(lapply(seq_along(lvls)[-1], function(k) {
+    V <- svyrecvar(cbind(Zm[, k] - Zm[, 1], Zm[, k] / pm[k] - Zm[, 1] / pm[1]),
+                   sd_cc$cluster, sd_cc$strata, sd_cc$fpc, postStrata = sd_cc$postStrata)
+    tibble(level = lvls[k], pm_ref = 100 * pm[1], pm_k = 100 * pm[k],
+           diff = 100 * (pm[k] - pm[1]), se_diff = 100 * sqrt(V[1, 1]),
+           log_ratio = log(pm[k] / pm[1]), se_lr = sqrt(V[2, 2]))
+  }))
+}
+# The same quantities from our functions
+fast_contrasts <- function(m, var, lvls, sub = TRUE) {
+  mg <- svy_margins(m, des, var, lvls, sub = sub)
+  margin_contrasts(mg, des) %>%
+    transmute(level, pm_ref = 100 * mg$pm[1], pm_k = 100 * mg$pm[match(level, mg$level)],
+              diff = diff_pp, se_diff = (diff_hi - diff_lo) / (2 * 1.96),
+              log_ratio = log(ratio), se_lr = log(ratio_hi / ratio_lo) / (2 * 1.96))
+}
+
+lv_l <- levels(eda$lonely_m); lv_s <- levels(eda$support_m)
+specs <- list(
+  list(model = "M1, Poisson",          f = f_m1,  fam = "poisson"),
+  list(model = "M1, logistic",         f = f_m1,  fam = "binomial"),
+  list(model = "M1 + lonely x support, Poisson",  f = f_sup, fam = "poisson"),
+  list(model = "M1 + lonely x support, logistic", f = f_sup, fam = "binomial"))
+t_check <- system.time({
+  val <- lapply(specs, function(sp) {
+    mine <- svy_glm_fast(sp$f, des, cc_main, sp$fam)
+    ref  <- svyglm(sp$f, design = sd_cc, influence = TRUE,
+                   family = if (sp$fam == "poisson") quasipoisson() else quasibinomial())
+    stopifnot(identical(names(coef(ref)), names(mine$coef)))
+    Vr <- vcov(ref); Vm <- mine$vcov
+    # Margins: loneliness (and support) over the whole sample for M1; the
+    # most vs least lonely contrast within each support level for M1 + interaction
+    if (identical(sp$f, f_m1)) {
+      groups <- list(list(label = "all", var = "lonely_m", lv = lv_l, sub = NULL),
+                     list(label = "all", var = "support_m", lv = lv_s, sub = NULL))
+    } else {
+      groups <- lapply(lv_s, function(s) list(label = paste("support", s), var = "lonely_m",
+                                              lv = lv_l[c(1, 3)], sub = s))
+    }
+    cmp <- bind_rows(lapply(groups, function(g) {
+      a <- fast_contrasts(mine, g$var, g$lv,
+                          sub = if (is.null(g$sub)) TRUE else eda$support_m %in% g$sub)
+      b <- ind_contrasts(ref, g$var, g$lv,
+                         sub_cc = if (is.null(g$sub)) rep(TRUE, nrow(dat_cc)) else dat_cc$support_m %in% g$sub)
+      bind_cols(tibble(model = sp$model, subgroup = g$label, exposure = g$var), a,
+                b %>% select(-level) %>% rename_with(~ paste0(.x, "_ref")))
+    }))
+    list(model = sp$model, p = length(coef(ref)),
+         coef = max(abs(coef(ref) - mine$coef)),
+         vcov = max(abs(Vr - Vm) / sqrt(outer(diag(Vm), diag(Vm)))),
+         se   = max(abs(sqrt(diag(Vr)) / sqrt(diag(Vm)) - 1)),
+         cmp  = cmp)
+  })
+})[["elapsed"]]
+val_coef <- bind_rows(lapply(val, function(v) tibble(model = v$model, p = v$p,
+  `max |coef diff|` = v$coef, `max |cov diff| / (SE_j SE_k)` = v$vcov,
+  `max rel. SE diff` = v$se)))
+val_marg <- bind_rows(lapply(val, `[[`, "cmp"))
+val_marg_sum <- val_marg %>% group_by(model) %>%
+  summarise(contrasts = n(),
+            `max |margin diff|, pp` = max(abs(c(pm_ref - pm_ref_ref, pm_k - pm_k_ref))),
+            `max |difference diff|, pp` = max(abs(diff - diff_ref)),
+            `max rel. SE diff (difference)` = max(abs(se_diff_ref / se_diff - 1)),
+            `max rel. SE diff (log ratio)` = max(abs(se_lr_ref / se_lr - 1)), .groups = "drop") %>%
+  slice(match(val_coef$model, model))
+rm(sd_full, sd_cc, dat_cc, w_cc, val); invisible(gc())
+```
+
+```{r glm-validate-margins-show}
+kable(val_coef, digits = 10,
+      caption = "Check (c1): coefficients and the full covariance matrix, ours vs svyglm (full design, main-model sample)")
+kable(val_marg_sum, digits = 10,
+      caption = sprintf("Check (c2): standardized margins, differences and their SEs, ours vs svyglm + svyrecvar (all four models: %.0f s)", t_check))
+kable(val_marg %>% transmute(model, subgroup, contrast = paste(level, "vs ref"),
+                             `margin ref / level, %` = sprintf("%.2f / %.2f", pm_ref, pm_k),
+                             `diff, pp` = diff, `SE ours` = se_diff, `SE survey` = se_diff_ref,
+                             `SE log ratio ours` = se_lr, `SE log ratio survey` = se_lr_ref),
+      digits = 4, caption = "Every contrast in check (c2)")
+stopifnot(val_coef[, -(1:2)] < 1e-4, val_marg_sum[, -(1:2)] < 1e-4)
+```
+
+**What has been verified, and on which sample.** Four checks were run;
+(c) and (d) are cached (`cache = TRUE`) and recomputed only when the EDA
+code, the estimator code or the model specification changes (`cache_key`).
+
+| Check | Sample and design | Models | Quantities compared | Largest difference |
+|:--|:--|:--|:--|:--|
+| (a) | Delaware, Wyoming, Guam; design built on these three only; domain = `analysis_domain` | `fmd ~ lonely_m + support_m + age_group + sex + income4`, Poisson and logistic | coefficients; SEs (diagonal of the covariance) | coefficients < $10^{-10}$; SE $5.8\times10^{-6}$ relative |
+| (b) | Full file, main-model sample (61,056) | M1, Poisson (with timing) | coefficients; SEs | SE $4.6\times10^{-8}$ relative |
+| (c1) | Full file, main-model sample | M1 and M1 + lonely x support, each Poisson and logistic | coefficients; every element of the covariance matrix (54 x 54 or 58 x 58) | covariance `r sprintf("%.1e", max(val_coef[[4]]))`, scaled by $SE_j SE_k$ |
+| (c2) | Full file, main-model sample | the same four models | every standardized margin, difference and log ratio, and their SEs (14 contrasts) | margins and differences < $10^{-10}$ pp; SEs `r sprintf("%.1e", max(val_marg_sum[[5]], val_marg_sum[[6]]))` relative |
+| (d) | Main-model sample, 14 jurisdictions | M1 and M1 + lonely x support, both links | SEs of 14 statistics, linearisation vs jackknife | see the table after the jackknife chunk |
+
+**What (c) establishes.** The reference computation in (c2) does not use our
+functions. It takes the coefficients and influence functions from
+`svyglm(influence = TRUE)`, differentiates each margin numerically and
+computes the variance with the survey package's own `svyrecvar()`. It
+therefore validates, for both links, the three steps that produce the main
+results: the margin influence values in `svy_margins()`, the contrasts in
+`margin_contrasts()` and the design variance in `lin_cov()`. This includes
+every number shown in the presentation: the M1 Poisson margins
+(9.2% vs 36.0%, difference 26.8 points, SE 1.46) and the within-support
+differences of the interaction figure. Agreement is closer for Poisson
+(about $10^{-8}$) than for logistic (about $10^{-5}$). This is consistent
+with the explanation given under (b) (the information matrix taken at a
+different IRLS step matters more when the weights $v_i = \mu_i(1-\mu_i)$
+change between iterations), but that explanation remains unverified.
+
+**What (c) does not establish.** It checks the software, not the
+statistical method. Both computations rely on Taylor linearisation, which
+is a large-sample approximation. Check (d) addresses that.
+
+**Bootstrap: removed.** An earlier bootstrap attempt returned NA in every
+replicate. A single-replicate rerun traced this to the bootstrap code itself:
+the intercept was exactly collinear with the 14 in-sample state dummies,
+because the reference level of `state_f` (state code 1) is not in the 14
+jurisdictions. `glm.fit()` returned NA for `state_f72`, which turned every
+prediction into NA. The fit and prediction matrices themselves had identical
+columns. The attempt also took 2 hours for 200 replicates for reasons that
+were not identified, so it was dropped and replaced by the jackknife in (d).
+
+**Is the linearisation approximation adequate?** Linearisation replaces
+each nonlinear statistic (a regression coefficient, a standardized
+prevalence, a ratio) by a linear approximation and computes the variance of
+that approximation. With about 61,000 respondents in 361 strata this is
+expected to be accurate. A replication method recomputes the statistic
+itself on many perturbed weight sets, with no linear approximation, so the
+two give an independent check.
+
+The **delete-a-group jackknife** (Kott, 2001) suits this design. Each
+respondent is a PSU, so an ordinary jackknife would need 75,855 replicates.
+Instead:
+
+* the PSUs of the 14 jurisdictions are put in random order within strata
+  and dealt systematically into $G = 100$ groups;
+* replicate $r$ drops group $r$ and multiplies the other weights by
+  $G/(G-1)$;
+* every model is refitted and every statistic recomputed;
+* the variance is $\frac{G-1}{G}\sum_r(\hat\theta_r - \hat\theta)^2$.
+
+Because the groups are dealt within strata, each group is a small stratified
+subsample, so the stratification is approximately reflected. The aliased
+state column is removed with a pivoted QR before fitting, so the NA problem
+of the bootstrap cannot recur.
+
+*How much random variation to expect.* If the jackknife variance behaves
+like $\sigma^2\chi^2_{G-1}/(G-1)$, its coefficient of variation is
+$\sqrt{2/(G-1)} = \sqrt{2/99} \approx 14\%$. By the delta method, the
+jackknife **SE** varies by about half that,
+$1/\sqrt{2(G-1)} \approx 7\%$ (one standard deviation). So 14% describes the
+variance estimate, and 7% describes the SE and hence the SE ratio. This
+treats the linearised SE as fixed and the $\chi^2_{99}$ form as exact; both
+are approximations. It is a rough guide, not a test.
+
+```{r jackknife, cache = TRUE, cache.extra = cache_key}
+# (d) Delete-a-group jackknife (Kott, 2001). PSUs of the 14 jurisdictions are
+# put in random order within strata and dealt systematically into G groups, so
+# every group is a small stratified subsample. Replicate r drops group r and
+# reweights the rest by G/(G-1); every statistic is recomputed from scratch.
+G <- 100
+set.seed(625)
+psu14 <- unique(data.frame(strata = eda$strata, psu = eda$psu)[eda$sdoh_state, ])
+psu14 <- psu14[order(psu14$strata, runif(nrow(psu14))), ]
+psu14$group <- (seq_len(nrow(psu14)) - 1) %% G + 1
+dd_jk <- eda[cc_main, ]
+grp <- psu14$group[match(paste(dd_jk$strata, dd_jk$psu), paste(psu14$strata, psu14$psu))]
+stopifnot(!anyNA(grp))
+
+# Design matrices built once; aliased columns removed with a pivoted QR (the
+# step whose absence made the earlier bootstrap attempt return NA)
+jk_setup <- function(f) {
+  X <- model.matrix(f, model.frame(f, dd_jk)); q <- qr(X)
+  keep <- colnames(X)[sort(q$pivot[seq_len(q$rank)])]
+  cf <- lapply(c("Rarely/Never", "Always/Usually"), function(l) {
+    nd <- dd_jk; nd$lonely_m <- factor(l, levels = levels(dd_jk$lonely_m))
+    model.matrix(f, model.frame(f, nd))[, keep]
+  })
+  list(X = X[, keep], cf = cf)
+}
+S1 <- jk_setup(f_m1); S3 <- jk_setup(f_sup)
+y_jk <- dd_jk$fmd; sup_jk <- dd_jk$support_m
+jk_stats <- function(w) {
+  out <- c()
+  for (fam in c("Poisson", "logistic")) {
+    F <- if (fam == "Poisson") quasipoisson() else quasibinomial()
+    b1 <- glm.fit(S1$X, y_jk, weights = w / mean(w), family = F)$coefficients
+    m1 <- sapply(S1$cf, function(M) sum(w * F$linkinv(drop(M %*% b1))) / sum(w))
+    out[paste(fam, "M1: lonely always/usually, coefficient")] <- b1["lonely_mAlways/Usually"]
+    out[paste(fam, "M1: support rarely/never, coefficient")]   <- b1["support_mRarely/Never"]
+    out[paste(fam, "M1: lonely margin difference, pp")] <- 100 * (m1[2] - m1[1])
+    out[paste(fam, "M1: lonely log marginal ratio")]    <- log(m1[2] / m1[1])
+    b3 <- glm.fit(S3$X, y_jk, weights = w / mean(w), family = F)$coefficients
+    p3 <- lapply(S3$cf, function(M) F$linkinv(drop(M %*% b3)))
+    for (s in levels(sup_jk)) {
+      i <- sup_jk == s
+      out[paste0(fam, " M1 + interaction: difference, pp, support ", s)] <-
+        100 * (sum(w[i] * p3[[2]][i]) - sum(w[i] * p3[[1]][i])) / sum(w[i])
+    }
+  }
+  out
+}
+w_jk <- dd_jk$weight
+t_jk <- system.time({
+  theta <- jk_stats(w_jk)
+  reps  <- sapply(seq_len(G), function(r) jk_stats(w_jk * ifelse(grp == r, 0, G / (G - 1))))
+})[["elapsed"]]
+se_jk <- sqrt((G - 1) / G * rowSums((reps - theta)^2))
+
+# Linearisation SEs of the same statistics, from our functions
+lin_se <- c()
+for (fam in c("Poisson", "logistic")) {
+  famc <- if (fam == "Poisson") "poisson" else "binomial"
+  m1 <- svy_glm_fast(f_m1, des, cc_main, famc)
+  se1 <- sqrt(diag(m1$vcov))
+  c1 <- fast_contrasts(m1, "lonely_m", levels(eda$lonely_m)) %>% filter(level == "Always/Usually")
+  m3 <- svy_glm_fast(f_sup, des, cc_main, famc)
+  c3 <- bind_rows(lapply(levels(eda$support_m), function(s)
+    fast_contrasts(m3, "lonely_m", levels(eda$lonely_m)[c(1, 3)], sub = eda$support_m %in% s)))
+  lin_se <- c(lin_se, se1["lonely_mAlways/Usually"], se1["support_mRarely/Never"],
+              c1$se_diff, c1$se_lr, c3$se_diff)
+  rm(m1, m3)
+}
+jk_tab <- tibble(statistic = names(theta), estimate = unname(theta),
+                 se_linearised = unname(lin_se), se_jackknife = unname(se_jk),
+                 ratio = se_jackknife / se_linearised)
+rm(S1, S3, dd_jk, reps); invisible(gc())
+```
+
+```{r jackknife-show}
+kable(jk_tab %>% mutate(statistic = sub(", coefficient", " (log scale)", statistic)),
+      digits = 4, col.names = c("Statistic", "Estimate", "SE linearised", "SE jackknife", "Ratio"),
+      caption = sprintf("Check (d): linearisation vs delete-a-group jackknife (G = %d groups, %.0f s)", G, t_jk))
+```
+
+**Result of the jackknife check.** For all 14 statistics the jackknife SE
+is within `r sprintf("%.0f%%", 100 * max(abs(jk_tab$ratio - 1)))` of the
+linearised SE (ratios `r sprintf("%.2f-%.2f", min(jk_tab$ratio), max(jk_tab$ratio))`).
+Every ratio is within about two of the approximate 7% SDs above, and there
+is no systematic direction: `r sum(jk_tab$ratio > 1)` ratios are above 1 and
+`r sum(jk_tab$ratio < 1)` below. The same holds for:
+
+* coefficients (log APR, log OR);
+* standardized differences (Poisson and logistic);
+* log marginal ratios;
+* the within-support differences of the interaction model, which are based
+  on smaller groups.
+
+The largest ratio, `r sprintf("%.2f", max(jk_tab$ratio))`, is for the
+support "Sometimes" group in both links. A difference of this size would
+widen the corresponding 95% CI by about one point on each side, and the
+interpretation would not change. We conclude that the linearisation
+variance is adequate for the statistics reported here. The jackknife point
+estimates with the full weights reproduce the main estimates exactly
+(`Estimate` column), so the replication code fits the same models.
+
+# Primary Analysis: Adjusted Prevalence Ratios
+
+**Why APR is the primary measure.**
+
+* *Pro: it does not exaggerate a common outcome.* FMD affects about 16% of the
+  domain and about 60% of the most lonely. When the outcome is this common the
+  odds ratio is much further from 1 than the prevalence ratio (Section 4
+  shows the size of the gap in our data), and readers tend to read an OR as
+  "times as likely".
+* *Pro: it is collapsible.* Adding a covariate that is not a confounder
+  leaves a prevalence ratio unchanged, but changes an odds ratio. Our nested
+  models (M0 crude, M1 adjusted, M2 + possible mediators) are compared to see
+  how much of the association the covariates account for; with APRs that
+  change reflects confounding (or mediation) only, not the arithmetic of the
+  odds scale.
+* *Pro: comparability.* The closest earlier study (MMWR 2024;73(24), 2022
+  BRFSS) reports APRs from log-linear models with a robust variance, so our
+  estimates can be set beside theirs.
+* *Con: the model can predict impossible values.* A log-linear (Poisson)
+  model does not keep the fitted prevalence below 1; for very high-risk
+  covariate patterns it can exceed 1 (checked below). The robust (sandwich)
+  variance keeps inference valid, but individual predictions are not
+  probabilities.
+* *Con: no fully satisfactory likelihood.* The binomial model with a log
+  link (log-binomial) is the natural model but often fails to converge with
+  a common outcome and many covariates; the Poisson "working" model used
+  here (Zou, 2004) is the standard workaround, at some loss of efficiency.
+* *Con: asymmetry.* The prevalence ratio for having FMD is not the
+  reciprocal of the ratio for not having it, so the choice of the outcome
+  direction matters (we always model FMD = 1).
+
+Alongside the ratios we report **predictive margins**: the average predicted
+prevalence of FMD if everybody in the domain had a given level of loneliness
+(or support), with the other covariates as observed. Their differences give
+the association on the **additive scale** (percentage points), which matters
+for effect modification (Section 3.3).
+
+**How the main model is fitted.** M1 is a *survey-weighted modified
+Poisson* model. Three pieces make it up.
+
+* *Model.* It is a Poisson GLM with a log link for the 0/1 outcome `fmd`
+  (`family = "poisson"` in `svy_glm_fast()`), so
+  $\log P(\text{FMD}=1 \mid x) = x^\top\beta$ and $\exp(\beta)$ is a
+  prevalence ratio.
+* *"Modified".* The Poisson variance is only a working assumption: a 0/1
+  outcome is not Poisson, so the model-based SEs would be wrong. The SEs come
+  from the sandwich (influence-based) variance instead, as in Zou (2004).
+* *"Survey-weighted".* The coefficients are weighted by `_LLCPWT`, and the
+  sandwich is computed over strata and PSUs as described in Section 2.
+
+The 95% CIs are $\exp(\hat\beta \pm 1.96\,\widehat{SE})$.
+
+## Nested models
+
+**Why.** M0 shows the crude association of each exposure adjusted only for
+the other; M1 adds the confounders identified in the EDA (Section 10 of the
+EDA) and state; M2 adds depression diagnosis, physically unhealthy days,
+sleep and exercise, which may lie on the pathway from loneliness to
+distress. M2 is *not* a better-adjusted version of M1: if these variables are
+mediators, M2 removes part of the association we want to describe. The
+change from M1 to M2 shows how much of the association runs alongside them.
+
+```{r apr-models}
+f_m0 <- fmd ~ lonely_m + support_m
+f_m2 <- update(f_m1, paste(". ~ . +", paste(mediators, collapse = " + ")))
+# the same respondents in M0 and M1 (complete covariates), M2 on its own sample
+p0 <- svy_glm_fast(f_m0, des, cc_main, "poisson")
+p1 <- svy_glm_fast(f_m1, des, cc_main, "poisson")
+p2 <- svy_glm_fast(f_m2, des, cc_med,  "poisson")
+p1_m2sample <- svy_glm_fast(f_m1, des, cc_med, "poisson")   # M1 on the M2 sample
+
+apr_tab <- bind_rows(
+  exp_tab(p0, "^lonely_m|^support_m") %>% mutate(model = "M0 crude"),
+  exp_tab(p1, "^lonely_m|^support_m") %>% mutate(model = "M1 adjusted"),
+  exp_tab(p1_m2sample, "^lonely_m|^support_m") %>% mutate(model = "M1 on M2 sample"),
+  exp_tab(p2, "^lonely_m|^support_m") %>% mutate(model = "M2 + possible mediators")
+) %>% mutate(term = sub("^lonely_m", "Lonely: ", sub("^support_m", "Support: ", term)))
+
+kable(apr_tab %>% transmute(model, term, `APR (95% CI)` = fmt_ci(est, lo, hi)) %>%
+        pivot_wider(names_from = model, values_from = `APR (95% CI)`),
+      caption = "Adjusted prevalence ratios of FMD (references: lonely rarely/never; support always/usually)")
+
+fitted_gt1 <- c(M1 = mean(fitted(p1$fit) > 1), M2 = mean(fitted(p2$fit) > 1))
+```
+
+**Results.** In the main model (M1) adults who feel lonely always or usually
+have
+`r sprintf("%.1f", apr_tab$est[apr_tab$model == "M1 adjusted" & apr_tab$term == "Lonely: Always/Usually"])`
+times the prevalence of FMD of those who rarely or never feel lonely, and
+those lonely sometimes
+`r sprintf("%.1f", apr_tab$est[apr_tab$model == "M1 adjusted" & apr_tab$term == "Lonely: Sometimes"])`
+times. Lack of support is associated with FMD independently of loneliness
+(APR about 1.7 for "sometimes" and 2.0 for "rarely/never"). With three
+levels both gradients are monotone; the "Never" dip in support found in the
+EDA is not visible here because "Rarely" and "Never" are combined.
+
+* *M0 to M1*: adjustment reduces the loneliness APR from about 4.7 to 3.9
+  (about 12% on the log scale) and the support APRs only slightly. The
+  confounders found in the EDA explain some of the crude gradient, but most
+  of it remains.
+* *M1 to M2*: adding depression diagnosis, physical health, sleep and
+  exercise lowers the loneliness APR much more, to about 2.4, while the
+  M1 estimate on the M2 sample is unchanged (3.9), so the drop is due to the
+  added variables, not the smaller sample. This is what one would expect if
+  these variables are partly on the pathway (or measure the same underlying
+  condition as FMD); the cross-sectional data cannot tell which. Loneliness
+  remains clearly associated with FMD even in M2.
+* *The working model's weakness shows*: `r sum(fitted(p1$fit) > 1)` of the
+  M1 respondents (`r sprintf("%.1f%%", 100 * fitted_gt1["M1"])`) have a fitted
+  "prevalence" above 1 (maximum `r sprintf("%.2f", p1$max_fitted)`). They are
+  a small group of high-risk covariate patterns. The ratios and their
+  sandwich CIs do not require the fitted values to be probabilities, but the
+  fitted values are used for the predicted prevalences, which is why those are
+  cross-checked with the logistic model in Section 4.
+
+**What the two headline APRs compare.**
+
+* *Loneliness.* Among the
+  `r format(sum(cc_main), big.mark = ",")` adults in the main-model sample,
+  those who felt lonely **always or usually** had an estimated **3.91 times
+  (95% CI 3.48-4.40)** the prevalence of FMD of those who felt lonely
+  **rarely or never** (the reference). This compares people with the same
+  level of emotional support, age group, sex, race/ethnicity, education,
+  income, employment, marital status and state.
+* *Support.* Adults who **rarely or never** got the emotional support they
+  needed had **1.95 times (1.74-2.18)** the prevalence of FMD of those who
+  **always or usually** got it (the reference), at the same level of
+  loneliness and the same covariates.
+
+Both CIs are design-based (Section 2) and describe sampling uncertainty only.
+Because M1 has a log link and no exposure interactions, each APR is also the
+ratio of the two predictive margins in Section 3.2 (36.0% / 9.2%). The
+coefficient and the marginal ratio coincide (`contr_tab`).
+
+**Same sample for the nested comparisons.** The M0 $\to$ M1 comparison uses one
+sample (`cc_main`, 61,056). For the M1 $\to$ M2 comparison, M1 is refitted on
+M2's own sample (`p1_m2sample`, `cc_med`, 56,831). On that sample the
+loneliness APR is 3.88 in M1 and 2.39 in M2. The drop therefore reflects the
+added variables, not the 4,225 respondents M2 loses.
+
+In cross-sectional data this drop can be read in several ways:
+
+* depression, poor physical health, short sleep and inactivity lie between
+  loneliness and distress (mediation);
+* they are common causes of both;
+* distress produces them and loneliness alike (reverse direction);
+* they partly measure the same condition as FMD.
+
+The data cannot separate these. The drop shows how much of the association
+is shared with these variables, not how much is "explained" causally.
+
+Among the covariates, being unable to work (APR 1.9), female sex (1.4) and
+recent unemployment are the strongest correlates, and FMD falls steeply with
+age after 50, as in the EDA. After adjustment the income gradient is weak.
+
+```{r apr-other-coefs}
+kable(exp_tab(p1, "^age_group|^sex|^race|^education|^income|^employment|^marital") %>%
+        transmute(term, `APR (95% CI)` = fmt_ci(est, lo, hi)),
+      caption = "M1: adjusted prevalence ratios of the covariates")
+```
+
+## Adjusted predicted prevalences
+
+**Why.** Ratios hide the baseline. The predictive margins from M1 express the
+association as prevalences and percentage-point differences that a reader can
+compare directly with the crude prevalences in the EDA.
+
+**How a standardized (adjusted) prevalence is computed.** `svy_margins()`
+works the same way for the Poisson and the logistic model; only the inverse
+link differs.
+
+1. *Comparison scenarios for the same people.* It takes all respondents in
+   the model sample (within a subgroup, `sub`, for the interaction models)
+   and makes copies of their data in which `lonely_m` is set to one level,
+   say "Rarely/Never", for everybody, then "Always/Usually" for everybody.
+   All other covariates stay as observed.
+2. *Predict for each person.* It computes each person's predicted
+   probability of FMD under each scenario from the fitted coefficients:
+   $\exp(x^\top\hat\beta)$ for Poisson, $\text{logit}^{-1}(x^\top\hat\beta)$
+   for logistic. Poisson predictions above 1 are **not** truncated.
+3. *Average with the survey weights.* The margin is
+   $\sum w_i \hat p_i / \sum w_i$ over the same people, so both scenarios
+   describe the same weighted population.
+
+Two further steps are in the code. The ratio and difference of two margins
+give the marginal PR and the percentage-point difference
+(`margin_contrasts()`). Their SEs combine two sources of uncertainty: the
+weighted average and the estimated $\hat\beta$ (Section 2).
+
+```{r apr-margins, fig.height = 3}
+mg_lon <- svy_margins(p1, des, "lonely_m", levels(eda$lonely_m))
+mg_sup <- svy_margins(p1, des, "support_m", levels(eda$support_m))
+margins_tab <- bind_rows(
+  tibble(exposure = "Loneliness", level = mg_lon$level, pm = mg_lon$pm,
+         se = sqrt(diag(lin_cov(mg_lon$Z, des)))),
+  tibble(exposure = "Emotional support", level = mg_sup$level, pm = mg_sup$pm,
+         se = sqrt(diag(lin_cov(mg_sup$Z, des))))
+) %>% mutate(lo = pm - 1.96 * se, hi = pm + 1.96 * se,
+             level = factor(level, unique(level)))
+contr_tab <- bind_rows(
+  margin_contrasts(mg_lon, des) %>% mutate(exposure = "Loneliness"),
+  margin_contrasts(mg_sup, des) %>% mutate(exposure = "Emotional support"))
+
+kable(margins_tab %>% transmute(exposure, level,
+                                `Adjusted FMD % (95% CI)` = fmt_ci(100 * pm, 100 * lo, 100 * hi, 1)),
+      caption = "Predictive margins from M1")
+kable(contr_tab %>% transmute(exposure, level,
+                              `Marginal PR (95% CI)` = fmt_ci(ratio, ratio_lo, ratio_hi),
+                              `Difference, pp (95% CI)` = fmt_ci(diff_pp, diff_lo, diff_hi, 1)),
+      caption = "Contrasts with the reference level (M1 margins)")
+
+ggplot(margins_tab, aes(level, 100 * pm)) +
+  geom_pointrange(aes(ymin = 100 * lo, ymax = 100 * hi), colour = "steelblue") +
+  facet_wrap(~ exposure, scales = "free_x") +
+  labs(x = NULL, y = "Adjusted FMD, % (95% CI)",
+       title = "Adjusted predicted prevalence of FMD (M1, Poisson)") +
+  theme_minimal() + theme(panel.grid.minor = element_blank())
+```
+
+If everybody in the main-model sample felt lonely rarely or never, the
+model-predicted prevalence of FMD would be 9.2%; if everybody felt lonely
+always or usually, 36.0%. That is a difference of 26.8 percentage points
+(23.9-29.7). For support the corresponding contrast is 12.6% vs 24.5%
+(11.9 points). The marginal PRs reproduce the coefficient APRs exactly
+because M1 has no interactions with the exposures.
+
+These margins are model-based and standardised to the covariate
+distribution of the whole sample, not to that of the lonely respondents.
+This is one reason they are lower than the crude FMD of those who felt
+lonely "always" in the EDA (about 62%, EDA Summary). The gap is consistent
+with the most lonely having more of the other risk factors (EDA Section 10),
+but we have not decomposed it. These are Poisson margins; the logistic M1
+gives a larger contrast for the most lonely (Section 4).
+
+## Effect modification
+
+**Why.** The EDA left three pre-specified candidates: loneliness x income
+(main candidate: crude OR rising with income, trend p < 0.001), loneliness x
+support and loneliness x age (secondary). Each is added to M1 separately
+(M3a-c) and tested with a Wald test of all interaction terms. Because a
+gradient can differ on one scale and not on another, we report each
+interaction on the **multiplicative scale** (APR within each group) and on the
+**additive scale** (difference in predicted prevalence, most vs least lonely,
+within each group). For income the main effect uses the five-level `income4`
+(including "Missing") so that it matches the interaction; for age the
+six age groups stay in the model and the interaction uses `age3`.
+
+```{r em-models}
+covars_inc <- sub("^income$", "income4", covars)
+f_m3 <- list(
+  income  = as.formula(paste("fmd ~ lonely_m * income4 + support_m +",
+                             paste(setdiff(covars_inc, "income4"), collapse = " + "))),
+  support = update(f_m1, . ~ . + lonely_m:support_m),
+  age     = update(f_m1, . ~ . + age3 + lonely_m:age3))
+mod_var <- c(income = "income4", support = "support_m", age = "age3")
+
+em_fit <- lapply(f_m3, function(f) svy_glm_fast(f, des, cc_main, "poisson"))
+# the same interaction models with a logit link, for the additive-scale check
+em_fit_logit <- lapply(f_m3, function(f) svy_glm_fast(f, des, cc_main, "binomial"))
+em_wald <- bind_rows(lapply(names(em_fit), function(k)
+  c(interaction = paste("lonely x", k), wald(em_fit[[k]], "^lonely_m.*:"))))
+em_wald <- em_wald %>% mutate(across(c(stat, df, p), as.numeric))
+kable(em_wald %>% mutate(p = p_tab(p)), digits = 2, col.names = c("Interaction", "Wald chi-sq", "df", "p"),
+      caption = "Multiplicative interaction tests (Poisson, added to M1)")
+
+# Within each modifier group: APR (most vs least lonely) from the model
+# coefficients, and the difference in predicted prevalence (additive scale)
+em_within <- function(k, fits = em_fit) {
+  m <- fits[[k]]; g <- eda[[mod_var[k]]]
+  bind_rows(lapply(levels(g), function(lv) {
+    mg <- svy_margins(m, des, "lonely_m", levels(eda$lonely_m), sub = g %in% lv)
+    ct <- margin_contrasts(mg, des) %>% filter(level == "Always/Usually")
+    tibble(modifier = k, group = lv, pm_low = 100 * mg$pm[1], pm_high = 100 * mg$pm[3],
+           ratio = ct$ratio, ratio_lo = ct$ratio_lo, ratio_hi = ct$ratio_hi,
+           diff_pp = ct$diff_pp, diff_lo = ct$diff_lo, diff_hi = ct$diff_hi,
+           z = list(mg$Z[, 3] - mg$Z[, 1]))
+  }))
+}
+em_tab <- bind_rows(lapply(names(em_fit), em_within))
+em_tab_logit <- bind_rows(lapply(names(em_fit_logit), em_within, fits = em_fit_logit))
+
+# Additive scale: test that the difference is the same in every group
+additive_test <- function(k, groups = NULL, tab = em_tab) {
+  r <- tab %>% filter(modifier == k)
+  if (!is.null(groups)) r <- r %>% filter(group %in% groups)
+  V <- lin_cov(do.call(cbind, r$z), des) * 1e4; th <- r$diff_pp
+  C <- cbind(-1, diag(length(th) - 1)); dl <- C %*% th
+  stat <- drop(t(dl) %*% solve(C %*% V %*% t(C)) %*% dl)
+  c(stat = stat, df = nrow(C), p = pchisq(stat, nrow(C), lower.tail = FALSE))
+}
+inc4 <- c("<$25k", "$25-50k", "$50-100k", "$100k+")
+add_tests_for <- function(tab) bind_rows(
+  c(test = "Income (4 reported groups)", additive_test("income", inc4, tab = tab)),
+  c(test = "Support", additive_test("support", tab = tab)),
+  c(test = "Age", additive_test("age", tab = tab))) %>%
+  mutate(across(c(stat, df, p), as.numeric))
+add_tests <- add_tests_for(em_tab)
+add_tests_logit <- add_tests_for(em_tab_logit)
+lg <- function(k) em_tab_logit %>% filter(modifier == k)     # for inline text
+
+kable(em_tab %>% transmute(modifier, group,
+                           `FMD % least lonely` = round(pm_low, 1),
+                           `FMD % most lonely` = round(pm_high, 1),
+                           `APR (95% CI)` = fmt_ci(ratio, ratio_lo, ratio_hi),
+                           `Difference, pp (95% CI)` = fmt_ci(diff_pp, diff_lo, diff_hi, 1)),
+      caption = "Most vs least lonely within each group (adjusted margins from M3)")
+kable(add_tests %>% mutate(p = p_tab(p)), digits = 2, col.names = c("Additive-scale test", "Wald chi-sq", "df", "p"),
+      caption = "Equal percentage-point differences across groups (Poisson)")
+
+# The additive scale from both working models side by side
+kable(em_tab %>% transmute(modifier, group,
+                           `Poisson: diff, pp (95% CI)` = fmt_ci(diff_pp, diff_lo, diff_hi, 1)) %>%
+        mutate(`Logistic: diff, pp (95% CI)` = fmt_ci(em_tab_logit$diff_pp, em_tab_logit$diff_lo,
+                                                     em_tab_logit$diff_hi, 1),
+               `Logistic: FMD % least / most lonely` =
+                 sprintf("%.1f / %.1f", em_tab_logit$pm_low, em_tab_logit$pm_high)),
+      caption = "Most vs least lonely within each group: Poisson vs logistic margins")
+kable(tibble(test = add_tests$test,
+             `Poisson chi-sq (df)` = sprintf("%.2f (%d)", add_tests$stat, add_tests$df),
+             `Poisson p` = p_tab(add_tests$p),
+             `Logistic chi-sq (df)` = sprintf("%.2f (%d)", add_tests_logit$stat, add_tests_logit$df),
+             `Logistic p` = p_tab(add_tests_logit$p)),
+      caption = "Additive-scale tests from both working models")
+```
+
+```{r em-plot, fig.height = 3.4}
+ggplot(em_tab %>% mutate(group = factor(group, unique(group))),
+       aes(group, diff_pp)) +
+  geom_pointrange(aes(ymin = diff_lo, ymax = diff_hi), colour = "#D73027") +
+  facet_wrap(~ modifier, scales = "free_x") +
+  labs(x = NULL, y = "Most vs least lonely, pp (95% CI)",
+       title = "Additive scale: adjusted difference in FMD prevalence by group (M3, Poisson)") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 30, hjust = 1),
+                          panel.grid.minor = element_blank())
+```
+
+**Results: the answer depends on the scale.**
+
+* **Income.** On the multiplicative scale the interaction is clear (Wald
+  p `r fmt_p(em_wald$p[1])`): the APR for the most vs least lonely rises from
+  about 2.9 in the lowest income group to about 5.3 in the highest. On the
+  additive scale there is no evidence of a difference (p
+  `r fmt_p(add_tests$p[1])`): in every income group the most lonely have
+  about 26-30 points more FMD. The rising ratio mirrors the falling baseline: among the least lonely
+  FMD falls from about 15% to 7% with income, while among the most lonely it
+  is about 37-42% everywhere. So the earlier statement "loneliness matters
+  more at higher income" is true only in relative terms; in absolute terms,
+  the excess prevalence associated with loneliness is similar at every
+  income (Poisson p `r fmt_p(add_tests$p[1])`; logistic p
+  `r fmt_p(add_tests_logit$p[1])`, although the logistic point estimate is
+  highest for \$100k+). Earlier studies report a stronger association at *low* income;
+  our data agree with neither direction on the additive scale. Respondents
+  with missing income look like the high-income groups.
+* **Support.** Multiplicatively, loneliness has a much larger APR among
+  well-supported adults (about 5.4) than among poorly supported ones (about
+  2.6-2.9; p `r fmt_p(em_wald$p[2])`), again largely because the baseline is
+  higher with low support. On the additive scale the excess is larger with
+  low support. In the Poisson model it is about 36-37 vs 29 points (p
+  `r fmt_p(add_tests$p[2])`). In the logistic model (same interaction, logit link)
+  it is `r sprintf("%.1f and %.1f vs %.1f", lg("support")$diff_pp[2], lg("support")$diff_pp[3], lg("support")$diff_pp[1])`
+  points (p `r fmt_p(add_tests_logit$p[2])`). The direction agrees; whether the
+  difference reaches conventional significance depends on the working model.
+  The two exposures therefore combine less than multiplicatively on the
+  ratio scale and, in the point estimates, at least additively on the
+  prevalence scale. Lonely and
+  unsupported adults have the highest prevalence (about 56-58% Poisson,
+  `r sprintf("%.0f-%.0f%%", min(lg("support")$pm_high[2:3]), max(lg("support")$pm_high[2:3]))` logistic).
+* **Age.** Here the pattern reverses. The multiplicative evidence is weak
+  (p `r fmt_p(em_wald$p[3])`) and the APRs show no trend (4.1, 3.4, 4.8). On
+  the additive scale the excess prevalence clearly **falls with age**, from
+  about 34 points at 18-39 to about 22 points at 65+
+  (p `r fmt_p(add_tests$p[3])`). FMD falls with age in both groups, but
+  more steeply among the most lonely (about 46% to 27%) than among the least
+  lonely (about 11% to 6%), so the gap narrows.
+
+For public-health interpretation (how many cases are associated with
+loneliness in each group) the additive scale is the relevant one; for
+comparison with the literature and the APR tables the multiplicative scale
+is. We report both, as planned.
+
+**How to read the loneliness x support figure.** Use the middle panel
+("support") of the figure above (Poisson M3), together with the "support"
+rows of the table "Most vs least lonely within each group".
+
+1. *Two groups within one support level.* Start with the well-supported
+   (Always/Usually). For them the model predicts 6.6% FMD if all were least
+   lonely and 35.6% if all were most lonely, a difference of 29.0 points.
+   That is the first point in the panel.
+2. *Compare across support levels.* The same difference is 36.9 points
+   (Sometimes) and 35.9 points (Rarely/Never). The question is whether the
+   three points are at the same height.
+
+Three p-values test three different null hypotheses.
+
+* *Multiplicative Wald test* (`em_wald`; chi-sq 52.05, 4 df, p < 0.001). All
+  four `lonely_m:support_m` coefficients in the Poisson model are 0, i.e.
+  the APRs of *both* loneliness levels are the same at every support level.
+* *Additive test* (`add_tests`; chi-sq 5.37, 2 df, p = 0.068). The
+  most-vs-least-lonely *difference in standardized prevalence* is the same at
+  the three support levels. It concerns only the extreme contrast, hence
+  2 df.
+* *Logistic interaction Wald test* (Section 4; p < 0.001). The ORs are the
+  same at every support level.
+
+**Why the two scales disagree.** The baseline (least lonely) rises steeply
+with lower support: 6.6%, 19.0%, 22.2%. The most lonely rise less in
+relative terms: 35.6%, 55.9%, 58.1%. The ratio therefore falls (5.38 →
+2.94 $\to$ 2.61), while the difference grows (29.0 $\to$ 36.9 $\to$ 35.9 points). This
+happens whenever the most lonely group's prevalence rises by more
+percentage points, but by a smaller proportion, than the baseline.
+
+**Caveat for the absolute numbers.** The numbers in the figure are Poisson
+margins. Individual Poisson predictions can exceed 1 (326 respondents at the
+observed covariates in M1). Step 2 of the margin calculation averages them
+without truncation, so the high-risk margins are not averages of true
+probabilities. Section 4.1 shows that truncation would change them little,
+and that the logistic margins are better calibrated.
+
+The same contrasts from the logistic interaction models are **completed**
+for all three modifiers (table "Poisson vs logistic margins" above). Their
+point estimates and SEs are validated against `svyglm()` in check (c2) for
+the support model.
+
+* *Support.* The logistic differences are slightly larger in the poorly
+  supported groups (p `r fmt_p(add_tests_logit$p[2])` instead of
+  p `r fmt_p(add_tests$p[2])`).
+* *Income.* There is still no evidence of a difference (p
+  `r fmt_p(add_tests_logit$p[1])`), although the logistic point estimate
+  for \$100k+ is the largest
+  (`r sprintf("%.1f", lg("income")$diff_pp[4])` points).
+* *Age.* The decline with age is the same in both models (p
+  `r fmt_p(add_tests_logit$p[3])`).
+
+**Are the Poisson and logistic additive tests comparable?** Before the two
+p-values are compared, the code checks that they differ only in the link
+function:
+
+* *Same people.* Both interaction models are fitted to the same
+  respondents (identical complete-case indicator).
+* *Same standardization population.* Within each modifier group, both
+  average the predictions over the same respondents with the same weights.
+* *Same null hypothesis.* Both tests use the same contrast: the
+  most-vs-least-lonely difference in standardized prevalence is equal in
+  every group (for income, over the four reported groups).
+
+The chunk stops with an error if any of these fails. It also gives, for
+each group, the difference of that group's excess from the excess in the
+first group, with a 95% CI. This is the quantity the additive test asks
+about.
+
+```{r em-scale-check}
+em_same <- bind_rows(lapply(names(em_fit), function(k) {
+  mp <- em_fit[[k]]; ml <- em_fit_logit[[k]]; g <- eda[[mod_var[k]]]
+  stopifnot(identical(mp$ok, ml$ok), identical(mp$fit$formula, ml$fit$formula))
+  bind_rows(lapply(levels(g), function(lv) {
+    sp <- mp$ok & g %in% lv; sl <- ml$ok & g %in% lv
+    stopifnot(identical(sp, sl))
+    tibble(modifier = k, group = lv, n = sum(sp), weight_sum = sum(des$w[sp]))
+  }))
+}))
+stopifnot(identical(em_tab$group, em_tab_logit$group),
+          identical(em_tab$modifier, em_tab_logit$modifier))
+kable(em_same %>% mutate(weight_sum = format(round(weight_sum), big.mark = ",")),
+      caption = "Standardization population of each group: identical in the Poisson and logistic models")
+
+# Difference of each group's excess (most - least lonely, pp) from the excess
+# in the first group of the same modifier, with a 95% CI
+dd_contrasts <- function(tab, model) bind_rows(lapply(unique(tab$modifier), function(k) {
+  r <- tab %>% filter(modifier == k)
+  V <- lin_cov(do.call(cbind, r$z), des) * 1e4
+  bind_rows(lapply(seq_len(nrow(r))[-1], function(j) {
+    est <- r$diff_pp[j] - r$diff_pp[1]; se <- sqrt(V[j, j] + V[1, 1] - 2 * V[j, 1])
+    tibble(model = model, modifier = k, group = r$group[j], vs = r$group[1],
+           dd = est, dd_lo = est - 1.96 * se, dd_hi = est + 1.96 * se)
+  }))
+}))
+dd_tab <- bind_rows(dd_contrasts(em_tab, "Poisson"), dd_contrasts(em_tab_logit, "logistic"))
+kable(dd_tab %>% transmute(modifier, group, vs, model,
+                           `Difference in excess, pp (95% CI)` = sprintf("%.1f (%.1f to %.1f)", dd, dd_lo, dd_hi)) %>%
+        arrange(modifier, group, model),
+      caption = "Excess FMD among the most lonely in each group minus that in the first group")
+ddx <- function(k, gr, mod) dd_tab %>% filter(modifier == k, group == gr, model == mod)
+ci_txt <- function(x) sprintf("%.1f points (95%% CI %.1f to %.1f)", x$dd, x$dd_lo, x$dd_hi)
+```
+
+All three conditions hold, so the Poisson and logistic additive tests
+differ only in the working model. For support:
+
+* *Sometimes vs always/usually supported.* The excess is larger by
+  `r ci_txt(ddx("support", "Sometimes", "logistic"))` in the logistic model
+  and by `r ci_txt(ddx("support", "Sometimes", "Poisson"))` in the Poisson
+  model.
+* *Rarely/never vs always/usually supported.* The excess is larger by
+  `r ci_txt(ddx("support", "Rarely/Never", "logistic"))` (logistic) and
+  `r ci_txt(ddx("support", "Rarely/Never", "Poisson"))` (Poisson).
+
+The 2-df tests give p `r fmt_p(add_tests_logit$p[2])` (logistic) and
+p `r fmt_p(add_tests$p[2])` (Poisson). The evidence for additive
+modification by support is therefore **model-sensitive**: stronger under the
+logistic model and weaker under the Poisson model, with the same direction.
+For age both models agree. For income the logistic point estimate is
+largest in the highest group
+(`r ci_txt(ddx("income", "$100k+", "logistic"))` vs \<\$25k), but the
+overall evidence of a difference is limited (p
+`r fmt_p(add_tests_logit$p[1])`).
+
+# Secondary Analysis: Odds Ratios
+
+**Why we also fit logistic models.**
+
+* *Pro: a proper model for a binary outcome.* Logistic regression always
+  gives fitted probabilities between 0 and 1, converges reliably and is the
+  standard model for survey data (`svyglm(family = quasibinomial)`), so
+  results are easy to reproduce and to compare with most of the literature.
+* *Pro: symmetry.* The OR for having FMD is the reciprocal of the OR for not
+  having it, so the result does not depend on how the outcome is coded.
+* *Pro: continuity with the EDA.* The effect-modification checks in the EDA
+  (Section 13) were done on the odds-ratio scale; the logistic models extend
+  them with adjustment.
+* *Con: exaggeration for a common outcome.* With FMD at 16% overall and about
+  60% among the most lonely, ORs are much larger than prevalence ratios (the
+  table below shows both), and are easily misread as risk ratios.
+* *Con: non-collapsibility.* An OR changes when a covariate is added even
+  without confounding, so the change between nested models mixes
+  confounding with a purely mathematical effect, which makes M0 vs M1 vs M2
+  comparisons harder to interpret.
+
+The logistic models also give a check on the Poisson working model: the
+predictive margins and the marginal prevalence ratio computed from M1
+logistic should be close to those from M1 Poisson.
+
+```{r or-models}
+l0 <- svy_glm_fast(f_m0, des, cc_main, "binomial")
+l1 <- svy_glm_fast(f_m1, des, cc_main, "binomial")
+l2 <- svy_glm_fast(f_m2, des, cc_med,  "binomial")
+or_tab <- bind_rows(
+  exp_tab(l0, "^lonely_m|^support_m") %>% mutate(model = "M0 crude"),
+  exp_tab(l1, "^lonely_m|^support_m") %>% mutate(model = "M1 adjusted"),
+  exp_tab(l2, "^lonely_m|^support_m") %>% mutate(model = "M2 + possible mediators")
+) %>% mutate(term = sub("^lonely_m", "Lonely: ", sub("^support_m", "Support: ", term)))
+kable(or_tab %>% transmute(model, term, `OR (95% CI)` = fmt_ci(est, lo, hi)) %>%
+        pivot_wider(names_from = model, values_from = `OR (95% CI)`),
+      caption = "Odds ratios of FMD (logistic, same samples as the APR models)")
+
+# OR vs APR side by side, and the marginal PR from the logistic model
+mg_lon_logit <- svy_margins(l1, des, "lonely_m", levels(eda$lonely_m))
+mg_sup_logit <- svy_margins(l1, des, "support_m", levels(eda$support_m))
+# logistic margins with CIs for both exposures (absolute scale of the report)
+margins_logit <- bind_rows(
+  tibble(exposure = "Loneliness", level = mg_lon_logit$level, pm = mg_lon_logit$pm,
+         se = sqrt(diag(lin_cov(mg_lon_logit$Z, des)))),
+  tibble(exposure = "Emotional support", level = mg_sup_logit$level, pm = mg_sup_logit$pm,
+         se = sqrt(diag(lin_cov(mg_sup_logit$Z, des))))
+) %>% mutate(lo = pm - 1.96 * se, hi = pm + 1.96 * se)
+contr_logit_tab <- bind_rows(
+  margin_contrasts(mg_lon_logit, des) %>% mutate(exposure = "Loneliness"),
+  margin_contrasts(mg_sup_logit, des) %>% mutate(exposure = "Emotional support"))
+kable(contr_logit_tab %>% transmute(exposure, level,
+                                    `Marginal PR (95% CI)` = fmt_ci(ratio, ratio_lo, ratio_hi),
+                                    `Difference, pp (95% CI)` = fmt_ci(diff_pp, diff_lo, diff_hi, 1)),
+      caption = "Contrasts of logistic M1 margins with the reference level (absolute scale of the report)")
+side <- bind_rows(
+  apr_tab %>% filter(model %in% c("M0 crude", "M1 adjusted", "M2 + possible mediators")) %>%
+    mutate(measure = "APR (Poisson)"),
+  or_tab %>% mutate(measure = "OR (logistic)")) %>%
+  filter(grepl("Lonely", term))
+kable(side %>% transmute(measure, model, term, est = round(est, 2)) %>%
+        pivot_wider(names_from = model, values_from = est),
+      caption = "Loneliness: APR vs OR across the nested models")
+kable(bind_rows(
+  margin_contrasts(mg_lon, des) %>% mutate(model = "M1 Poisson"),
+  margin_contrasts(mg_lon_logit, des) %>% mutate(model = "M1 logistic")) %>%
+    transmute(model, level, `Marginal PR (95% CI)` = fmt_ci(ratio, ratio_lo, ratio_hi),
+              `Difference, pp (95% CI)` = fmt_ci(diff_pp, diff_lo, diff_hi, 1)),
+  caption = "Predictive-margin contrasts for loneliness from the two models")
+
+em_wald_logit <- bind_rows(lapply(names(em_fit_logit), function(k)
+  c(interaction = paste("lonely x", k), wald(em_fit_logit[[k]], "^lonely_m.*:")))) %>%
+  mutate(across(c(stat, df, p), as.numeric))
+kable(em_wald_logit %>% mutate(p = p_tab(p)), digits = 2,
+      col.names = c("Interaction", "Wald chi-sq", "df", "p"),
+      caption = "Interaction tests on the odds-ratio scale (logistic, added to M1)")
+```
+
+**Results.** The ORs tell the same qualitative story but are much larger: in
+M1 the OR for lonely always/usually is about
+`r sprintf("%.1f", or_tab$est[or_tab$model == "M1 adjusted" & or_tab$term == "Lonely: Always/Usually"])`,
+more than twice the APR of
+`r sprintf("%.1f", apr_tab$est[apr_tab$model == "M1 adjusted" & apr_tab$term == "Lonely: Always/Usually"])`.
+Reading this OR as "eight times as likely" would be wrong. From M0 to M1 the
+OR falls by about 7% (8.97 to 8.30), the APR by about 16% (4.67 to 3.91), so
+the two measures suggest different amounts of confounding by the same
+covariates. This is consistent with the non-collapsibility of the OR, but
+the two models also differ in form, so the gap is not attributable to
+non-collapsibility alone.
+
+**Why the OR is larger, and what each describes.** The APR compares
+*probabilities*, the OR compares *odds* $p/(1-p)$. For one covariate
+pattern with prevalence $p_0$ (least lonely) and $p_1$ (most lonely),
+$\text{OR} = \text{PR} \times (1-p_0)/(1-p_1)$. Since FMD is common among
+the most lonely, $1-p_1$ is well below 1 and the OR exceeds the PR. With
+the M1 Poisson margins (9.2% and 36.0%) the factor is about
+$0.908/0.640 \approx 1.4$. The logistic coefficient (8.30) is larger still
+because it is a *conditional* OR. It holds within each covariate pattern,
+and in the high-risk patterns $p_1$ approaches 1, so the odds grow very
+fast. Averaging over the population does not return the same number
+(non-collapsibility).
+
+So the APR answers "how many times more common is FMD", and the OR answers
+"how many times higher are the odds within covariate strata". The two are
+close only when the outcome is rare, which FMD is not here.
+
+The predictive margins from the logistic M1 are close to the Poisson ones for
+"sometimes" lonely, but larger for "always/usually" (marginal PR about 4.3
+vs 3.9; difference about 32 vs 27 points). The two working models impose
+different shapes (covariate effects additive on the log vs the logit
+scale). The disagreement is concentrated in the most lonely level. The
+Poisson model also has fitted values above 1 in some high-risk covariate
+patterns; Section 4.1 shows that they do not account for the gap. The
+direction and size class of the association do not depend on the model. The
+largest contrast does, by about 10% for the marginal PR (4.35 vs 3.91) and
+about 5 points for the difference (32.1 vs 26.8). This should be stated with
+the results.
+
+On the odds-ratio scale the loneliness x income interaction is less
+clear-cut after adjustment (8-df Wald p `r fmt_p(em_wald_logit$p[1])`). The
+crude EDA result (trend p < 0.001) came from a 1-df trend test without
+adjustment, so the two p-values are not directly comparable. Loneliness x
+support remains
+(p `r fmt_p(em_wald_logit$p[2])`), and loneliness x age is not significant
+(p `r fmt_p(em_wald_logit$p[3])`), again showing that the conclusion about
+effect modification depends on the scale.
+
+## Poisson vs logistic margins: where does the gap come from?
+
+**Why.** For the most lonely the two working models give different
+standardized prevalences (marginal PR 3.91 vs 4.35, difference 26.8 vs 32.1
+points), and the Poisson model has fitted values above 1. If the predictions
+above 1 caused the gap, truncating them should move the Poisson margin
+towards the logistic one. If the gap comes from the different shapes of the
+two models, truncation changes little, and the question becomes which model
+describes the high-risk respondents better. That is checked by comparing,
+within tenths of predicted risk, each model's mean prediction with the
+observed weighted prevalence (calibration).
+
+```{r gt1-check}
+# Counterfactual predictions for every respondent of the main-model sample
+cf_pred <- function(m, var, lv) {
+  d <- des$data[m$ok, ]; tt <- delete.response(terms(m$fit))
+  d[[var]] <- factor(lv, levels = levels(des$data[[var]]))
+  X <- model.matrix(tt, model.frame(tt, d, xlev = m$fit$xlevels))[, names(m$coef), drop = FALSE]
+  m$fam$linkinv(drop(X %*% m$coef))
+}
+stopifnot(identical(p1$ok, l1$ok))
+w1 <- des$w[p1$ok]; wm <- function(x, w = w1) sum(w * x) / sum(w)
+lv_l <- levels(eda$lonely_m)
+pp <- sapply(lv_l, function(l) cf_pred(p1, "lonely_m", l))   # Poisson M1
+pl <- sapply(lv_l, function(l) cf_pred(l1, "lonely_m", l))   # logistic M1
+gt1_tab <- tibble(
+  scenario = paste("everyone", lv_l),
+  `n pred > 1` = colSums(pp > 1),
+  `weighted % > 1` = 100 * colSums(w1 * (pp > 1)) / sum(w1),
+  `max pred` = apply(pp, 2, max),
+  `Poisson margin %` = 100 * apply(pp, 2, wm),
+  `Poisson, truncated at 1 %` = 100 * apply(pmin(pp, 1), 2, wm),
+  `logistic margin %` = 100 * apply(pl, 2, wm))
+kable(gt1_tab, digits = c(0, 0, 2, 2, 2, 2, 2), format.args = list(big.mark = ","),
+      caption = "Counterfactual predictions of M1 under each loneliness scenario")
+
+# Where is the gap? Tenths of logistic predicted risk in the "everyone most
+# lonely" scenario; weighted mean prediction of each model, and the share of
+# the overall gap contributed by each tenth
+dec <- cut(pl[, 3], breaks = unique(quantile(pl[, 3], 0:10 / 10)), include.lowest = TRUE,
+           labels = FALSE)
+gap_tab <- tibble(dec, w = w1, pois = pp[, 3], logit = pl[, 3]) %>%
+  group_by(tenth = dec) %>%
+  summarise(`logistic mean %` = 100 * wm(logit, w), `Poisson mean %` = 100 * wm(pois, w),
+            `Poisson > 1, n` = sum(pois > 1),
+            contribution = sum(w * (logit - pois)), .groups = "drop") %>%
+  mutate(`share of gap %` = 100 * contribution / sum(contribution)) %>% select(-contribution)
+kable(gap_tab, digits = 1, caption = "Scenario 'everyone always/usually lonely': predictions by tenth of logistic risk")
+
+# Calibration at the observed covariates: observed weighted FMD vs mean fitted
+# value, by tenth of each model's own fitted risk
+calib <- function(m, label) {
+  f <- fitted(m$fit); y <- m$fit$y
+  tibble(f, y, w = w1, tenth = cut(f, unique(quantile(f, 0:10 / 10)), include.lowest = TRUE,
+                                   labels = FALSE)) %>%
+    group_by(tenth) %>%
+    summarise(model = label, observed = 100 * wm(y, w), predicted = 100 * wm(f, w), n = n(),
+              .groups = "drop")
+}
+cal_tab <- bind_rows(calib(p1, "Poisson"), calib(l1, "logistic"))
+cal_wide <- cal_tab %>% select(model, tenth, observed, predicted) %>%
+  pivot_wider(names_from = model, values_from = c(observed, predicted))
+kable(cal_wide, digits = 1, caption = "Calibration of M1 by tenth of fitted risk (weighted %)")
+cal_sum <- cal_tab %>% group_by(model) %>%
+  summarise(`mean |obs - pred|, pp` = mean(abs(observed - predicted)),
+            `top tenth: obs - pred, pp` = (observed - predicted)[which.max(tenth)])
+kable(cal_sum, digits = 2, caption = "Calibration summary")
+
+ggplot(cal_tab, aes(predicted, observed, colour = model)) +
+  geom_abline(linetype = 2, colour = "grey60") + geom_point() + geom_line() +
+  labs(x = "Mean fitted FMD, %", y = "Observed weighted FMD, %",
+       title = "Calibration of M1 by tenth of fitted risk") +
+  theme_minimal() + theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+**Results: the predictions above 1 do not explain the gap; the shape of
+the model does.**
+
+* *Truncation.* In the "everyone always/usually lonely" scenario
+  `r format(gt1_tab[[2]][3], big.mark = ",")` respondents
+  (`r sprintf("%.1f%%", gt1_tab[[3]][3])` weighted) have a Poisson
+  prediction above 1, up to `r sprintf("%.2f", gt1_tab[[4]][3])`.
+  Truncating them at 1 lowers the Poisson margin only from
+  `r sprintf("%.1f%%", gt1_tab[[5]][3])` to
+  `r sprintf("%.1f%%", gt1_tab[[6]][3])`. This moves it *away* from the
+  logistic margin (`r sprintf("%.1f%%", gt1_tab[[7]][3])`). Truncating the
+  out-of-range predictions therefore cannot explain the gap between the two
+  models; if anything, they raise the Poisson margin slightly.
+* *Where the gap comes from.* By tenth of logistic risk, the Poisson model
+  predicts less than the logistic model in tenths 1-9 and more only in the
+  top tenth. That tenth contains all 804 predictions above 1 and offsets
+  part of the gap (`r sprintf("%.0f%%", gap_tab[[5]][10])` share). The
+  log-linear model forces every covariate to multiply the risk by the same
+  factor at every risk level. For the most lonely, this compresses the
+  middle of the distribution and pushes the top above 1. The logistic model
+  lets the effect flatten near 1, which leaves room for higher predictions
+  in the middle.
+* *Calibration.* We compare each model's mean fitted value with the observed
+  weighted FMD, by tenth of its own fitted risk, at the observed covariates
+  of the main-model sample (n = 61,056). This is the only calibration
+  assessment made: no other grouping, no external data. On it, the logistic
+  M1 is better calibrated: mean absolute error
+  `r sprintf("%.2f", cal_sum[[2]][cal_sum$model == "logistic"])` points vs
+  `r sprintf("%.2f", cal_sum[[2]][cal_sum$model == "Poisson"])` for
+  Poisson. The Poisson model over-predicts in the low-risk tenths (for
+  example 5.2% predicted vs 3.4% observed in tenth 3) and under-predicts in
+  tenth 8 (15.5% vs 19.0%). Both are close in the top tenth.
+
+Calibration is checked at the observed covariates, whereas the margins
+extrapolate to scenarios: everybody at a given level of loneliness. Better
+calibration is therefore supporting evidence, not proof, that the logistic
+margins are closer to the truth. The two models agree closely for the
+"sometimes" scenario (23.2% vs 23.1%) and for the least lonely (9.2% vs
+9.6%). They disagree mainly when every respondent is put into the highest
+risk level.
+
+## Choice of scale and model for the report
+
+This section records the choice for the report (decided after the analysis
+above) and the evidence behind it. It does not change any estimate.
+
+1. **Ratios: the Poisson APR stays primary.** The APR was pre-specified as
+   the primary measure, it is collapsible and it is comparable with the MMWR
+   estimates. Its CIs are validated (checks c and d). The logistic OR is
+   reported as secondary.
+2. **Absolute scale: the logistic margins, with the Poisson margins
+   alongside.** The standardized prevalences and percentage-point
+   differences answer the question "how much higher is the prevalence".
+   They depend on the shape of the working model in the high-risk groups.
+   The logistic model is better calibrated (mean absolute error 0.44 vs
+   1.15 points). It never predicts above 1, and it is the model usually used
+   for predictive margins with survey data (Graubard and Korn, 1999). The
+   headline absolute contrast is therefore
+   `r sprintf("%.1f%%", gt1_tab[[7]][1])` vs
+   `r sprintf("%.1f%%", gt1_tab[[7]][3])`
+   (`r sprintf("%.1f", margin_contrasts(mg_lon_logit, des)$diff_pp[2])`
+   points) instead of 9.2% vs 36.0% (26.8 points). The Poisson numbers stay
+   in the tables, because the difference between the two is itself a
+   finding.
+3. **Effect modification: report both scales, interpret on the additive
+   scale.** The additive scale answers the public-health question (how many
+   extra cases of FMD go with loneliness in each group). The multiplicative
+   scale is what the APR tables and the literature use. Both are reported,
+   in line with Knol and VanderWeele (2012). With the logistic margins, the
+   conclusions are:
+   * no evidence of income modification on the additive scale (p
+     `r fmt_p(add_tests_logit$p[1])`), while the ratio rises with income;
+   * a larger absolute excess with less support (p
+     `r fmt_p(add_tests_logit$p[2])`; Poisson p `r fmt_p(add_tests$p[2])`,
+     so this result is model-sensitive), while the ratio falls;
+   * a smaller absolute excess with age (p `r fmt_p(add_tests_logit$p[3])`).
+4. **Consequence for the text.** Every ratio in the report is labelled as an
+   APR from the Poisson model, and every standardized prevalence or
+   percentage-point difference as coming from the logistic model, with the
+   Poisson value given where it matters. Where the two models disagree on
+   significance (support: Poisson p = 0.068, logistic p = 0.021), the report
+   states both.
+
+# Sensitivity Analyses
+
+**Why.** Each check changes one decision from the EDA and asks whether the
+main loneliness and support APRs (M1) move. Comparisons that change the
+sample (sexual orientation, living alone) are made against M1 refitted on
+exactly the same respondents, so that a change reflects the added variable,
+not the different sample.
+
+* *All 19 module states*: adds the five states with a blank questionnaire
+  version (EDA Section 15).
+* *Without Georgia*: half of Georgia's sleep data are missing (EDA Section 8).
+* *Without Guam and Puerto Rico*: the territories had unusual FMD and
+  loneliness levels (EDA Section 15).
+* *MMWR coding*: binary exposures (lonely at least sometimes; support
+  sometimes or less), to compare with the 2022 estimates.
+* *Age as a spline*: natural spline with 4 df instead of six groups (EDA
+  Section 12).
+* *+ Living alone*: without Pennsylvania's cell-phone respondents (EDA
+  Section 16).
+* *+ Sexual orientation*: Hawaii and Wisconsin only (EDA Section 16).
+
+```{r sensitivity}
+other5 <- state_tab$`_STATE`[!state_tab$all_versions]
+answered <- !is.na(eda$lonely) & !is.na(eda$support)
+dom19 <- (eda$sdoh_state | eda$state %in% other5) & answered
+eda$lonely_bin  <- factor(ifelse(eda$lonely_any, "Lonely", "Not lonely"),
+                          levels = c("Not lonely", "Lonely"))
+eda$support_bin <- factor(ifelse(eda$low_support, "Low", "High"), levels = c("High", "Low"))
+eda$so_cat <- fct_relevel(fct_collapse(eda$sex_orient,
+                                       "LGB/other" = c("Gay/lesbian", "Bisexual", "Something else")),
+                          "Straight")
+des$data <- eda
+so_dom <- dom & state_names[as.character(eda$state)] %in% c("Hawaii", "Wisconsin")
+hh_dom <- dom & eda$hh_reliable
+
+key_terms <- "^lonely_m|^support_m|^lonely_bin|^support_bin|^live_alone|^so_cat"
+sens_fit <- function(label, f, domain) {
+  m <- svy_glm_fast(f, des, domain, "poisson")
+  exp_tab(m, key_terms) %>% mutate(analysis = label, n = m$n)
+}
+f_spline <- update(f_m1, . ~ . - age_group + ns(age, df = 4))
+f_bin <- as.formula(paste("fmd ~ lonely_bin + support_bin +", paste(covars, collapse = " + ")))
+sens <- bind_rows(
+  sens_fit("Main (M1)", f_m1, dom),
+  sens_fit("All 19 states", f_m1, dom19),
+  sens_fit("Without Georgia", f_m1, dom & eda$state != 13),
+  sens_fit("Without Guam, Puerto Rico", f_m1, dom & !eda$state %in% c(66, 72)),
+  sens_fit("Age as spline", f_spline, dom),
+  sens_fit("MMWR binary exposures", f_bin, dom),
+  sens_fit("M1, without PA cell", f_m1, hh_dom & !is.na(eda$live_alone)),
+  sens_fit("M1 + living alone, without PA cell", update(f_m1, . ~ . + live_alone), hh_dom),
+  sens_fit("M1, HI + WI", f_m1, so_dom & !is.na(eda$so_cat)),
+  sens_fit("M1 + sexual orientation, HI + WI", update(f_m1, . ~ . + so_cat), so_dom)
+) %>% mutate(term = sub("^lonely_m|^lonely_bin", "Lonely: ",
+                        sub("^support_m|^support_bin", "Support: ", term)),
+                term = sub("^live_alone", "", sub("^so_cat", "", term)))
+sens_est <- function(a, t) sens %>% filter(analysis == a, term == t)
+
+# One row per analysis: most lonely (or binary lonely), least supported (or
+# binary low support), and the added variable where there is one
+pick <- function(d, terms) {
+  r <- d %>% filter(term %in% terms)
+  if (nrow(r) == 0) "" else fmt_ci(r$est[1], r$lo[1], r$hi[1])
+}
+sens_wide <- sens %>% group_by(analysis, n) %>%
+  group_modify(~ tibble(
+    lonely  = pick(.x, c("Lonely: Always/Usually", "Lonely: Lonely")),
+    support = pick(.x, c("Support: Rarely/Never", "Support: Low")),
+    added   = pick(.x, c("Alone", "LGB/other")))) %>%
+  ungroup() %>% slice(match(unique(sens$analysis), analysis))
+kable(sens_wide, format.args = list(big.mark = ","),
+      col.names = c("Analysis", "n", "Lonely always/usually*", "Support rarely/never*",
+                    "Added variable"),
+      caption = "Sensitivity analyses: APR (95% CI), Poisson with M1 covariates")
+```
+
+\* For the MMWR coding: lonely at least sometimes, and support sometimes or
+less. Added variable: living alone vs not, or LGB/other vs straight.
+
+```{r sensitivity-end, include=FALSE}
+```
+
+**Results.** The main estimates are stable. The APR for lonely
+always/usually stays between about 3.8 and 4.0 in every variant (all 19
+states, without Georgia, without the territories, age as a spline), and the
+APR for support rarely/never between 1.84 and 2.06 across the rows of the
+table.
+
+* *MMWR coding*: with binary exposures, the APR is
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Lonely: Lonely")$est)`
+  for loneliness and
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Support: Low")$est)`
+  for low support. The 2022 MMWR estimates were 3.05 and 2.6. Ours are
+  lower, especially for support; differences in the item wording (2022:
+  "socially isolated"; 2025: "lonely"), the states and the covariates
+  (we adjust each exposure for the other) can all contribute.
+* *Living alone* has an APR of
+  `r sprintf("%.2f (%.2f-%.2f)", sens_est("M1 + living alone, without PA cell", "Alone")$est, sens_est("M1 + living alone, without PA cell", "Alone")$lo, sens_est("M1 + living alone, without PA cell", "Alone")$hi)`
+  once the M1 covariates are in the model,
+  and adding it leaves the exposure APRs unchanged to two decimals. It is
+  not needed in the main model.
+* *Sexual orientation* (Hawaii and Wisconsin) is associated with FMD
+  (LGB/other vs straight: APR
+  `r sprintf("%.2f", sens_est("M1 + sexual orientation, HI + WI", "LGB/other")$est)`),
+  but adding it changes the loneliness APR only from
+  `r sprintf("%.2f", sens_est("M1, HI + WI", "Lonely: Always/Usually")$est)` to
+  `r sprintf("%.2f", sens_est("M1 + sexual orientation, HI + WI", "Lonely: Always/Usually")$est)`.
+  If the other states are similar, omitting it biases the main estimate very
+  little; this rests on two states and remains a limitation.
+
+## Multiple imputation
+
+**Why.** The main models use complete cases and keep missing income as its
+own level. Both choices are defensible, but they rest on assumptions: complete
+cases are unbiased if missingness does not depend on the outcome given the
+covariates, and a "Missing" income level adjusts for a mixture of income
+groups. Multiple imputation (MI) under missing at random (MAR) is the
+standard alternative. It keeps every domain respondent with an observed
+outcome and replaces "Missing" income with plausible values. If the APRs move
+little, neither choice drives the main result.
+
+**Set-up.**
+
+* *Imputation sample.* The `r format(sum(dom_fmd), big.mark = ",")` domain
+  respondents with observed FMD. The outcome itself is not imputed; it is
+  used as a predictor.
+* *Imputed variables.*
+  - race, education, employment and marital status: multinomial logistic
+    (`polyreg`);
+  - income (11 ordered groups, including the `r format(sum(eda$income[dom_fmd] == "Missing"), big.mark = ",")` "Missing"),
+    hours of sleep and physically unhealthy days: predictive mean matching
+    (`pmm`);
+  - depression diagnosis and exercise: logistic (`logreg`).
+* *Predictors in the imputation models.* FMD, both exposures, age, sex,
+  state and the log survey weight, besides the other imputed variables.
+  Including the weight and state is the usual way to make the imputation
+  model reflect the design.
+* *Number of imputations.* `r 10` imputations, each its own chain of
+  `r 10` iterations, run in parallel. Sleep and physical days are grouped
+  after imputation exactly as in the EDA.
+* *Analysis and pooling.* Each completed data set is analysed with the same
+  design-based Poisson model on the full design. Estimates are combined by
+  Rubin's rules: within-imputation (design) variance plus
+  $(1 + 1/m)$ times the between-imputation variance.
+
+```{r mi-impute, cache = TRUE, cache.extra = cache_key}
+library(mice)
+mi_dat <- eda[dom_fmd, ] %>%
+  transmute(fmd, lonely_m, support_m, age, sex, state_f = droplevels(state_f),
+            log_w = log(weight), race, education, employment, marital,
+            income = ifelse(income == "Missing", NA, as.integer(income)),
+            sleep_hours, physical_days, depression, exercise)
+mi_meth <- make.method(mi_dat)
+mi_meth[c("income", "sleep_hours", "physical_days")] <- "pmm"
+mi_meth[c("race", "employment", "marital", "education")] <- "polyreg"
+mi_meth[c("depression", "exercise")] <- "logreg"
+M_IMP <- 10; MAXIT <- 10
+t_mi <- system.time(
+  imp_list <- parallel::mclapply(seq_len(M_IMP), function(i)
+    mice(mi_dat, m = 1, maxit = MAXIT, method = mi_meth, seed = 6250 + i, printFlag = FALSE),
+    mc.cores = min(M_IMP, parallel::detectCores() - 1))
+)[["elapsed"]]
+stopifnot(all(sapply(imp_list, inherits, "mids")))
+imp <- Reduce(ibind, imp_list)
+mi_vars <- c("race", "education", "employment", "marital", "income", "sleep_hours",
+             "physical_days", "depression", "exercise")
+mi_completed <- lapply(seq_len(M_IMP), function(i) complete(imp, i)[, mi_vars])
+mi_missing <- colSums(is.na(mi_dat[, mi_vars]))
+rm(imp_list)
+```
+
+```{r mi-trace, fig.height = 3.2}
+# Convergence: mean of the imputed values in each chain, by iteration
+tr <- bind_rows(lapply(c("income", "sleep_hours", "physical_days"), function(v)
+  as_tibble(imp$chainMean[v, , ], .name_repair = "minimal") %>%
+    setNames(paste0("chain", seq_len(ncol(.)))) %>%
+    mutate(iteration = row_number(), variable = v) %>%
+    pivot_longer(starts_with("chain"), names_to = "chain", values_to = "mean")))
+ggplot(tr, aes(iteration, mean, group = chain)) + geom_line(alpha = 0.6) +
+  facet_wrap(~ variable, scales = "free_y") +
+  labs(x = "Iteration", y = "Mean of imputed values",
+       title = "MI convergence: one line per chain") +
+  theme_minimal() + theme(panel.grid.minor = element_blank())
+kable(tibble(variable = names(mi_missing), `missing (imputed)` = mi_missing,
+             `% of imputation sample` = 100 * mi_missing / nrow(mi_dat)),
+      digits = 1, format.args = list(big.mark = ","),
+      caption = sprintf("Imputed values (m = %d, %d iterations per chain; %.0f s)", M_IMP, MAXIT, t_mi))
+```
+
+```{r mi-analysis, cache = TRUE, cache.extra = cache_key, dependson = "mi-impute"}
+inc_levels <- levels(eda$income)[1:11]
+f_m1_mi <- update(f_m1, . ~ . - income + income_mi)
+f_m2_mi <- update(f_m2, . ~ . - income + income_mi)
+idx_mi <- which(dom_fmd)
+fit_imputed <- function(i, f) {
+  e <- eda; ci <- mi_completed[[i]]
+  for (v in c("race", "education", "employment", "marital", "depression", "exercise"))
+    e[[v]][idx_mi] <- ci[[v]]
+  e$income_mi <- factor(NA, levels = inc_levels)
+  e$income_mi[idx_mi] <- inc_levels[ci$income]
+  e$sleep_group[idx_mi] <- cut(ci$sleep_hours, breaks = c(0, 5, 6, 8, 9, 24),
+                               labels = levels(eda$sleep_group))
+  e$phys_group[idx_mi] <- cut(ci$physical_days, breaks = c(-Inf, 0, 13, 30),
+                              labels = levels(eda$phys_group))
+  d <- des; d$data <- e
+  m <- svy_glm_fast(f, d, dom_fmd, "poisson")
+  list(coef = m$coef, vcov = m$vcov, n = m$n)
+}
+rubin <- function(fits, pattern) {
+  i <- grep(pattern, names(fits[[1]]$coef)); m <- length(fits)
+  Q <- sapply(fits, function(f) f$coef[i]); U <- sapply(fits, function(f) diag(f$vcov)[i])
+  qbar <- rowMeans(Q); ubar <- rowMeans(U); B <- apply(Q, 1, var)
+  Tv <- ubar + (1 + 1 / m) * B
+  df <- (m - 1) * (1 + ubar / ((1 + 1 / m) * B))^2
+  tibble(term = names(qbar), est = exp(qbar), lo = exp(qbar - qt(0.975, df) * sqrt(Tv)),
+         hi = exp(qbar + qt(0.975, df) * sqrt(Tv)), fmi = (1 + 1 / m) * B / Tv, n = fits[[1]]$n)
+}
+mi_fit_m1 <- lapply(seq_len(M_IMP), fit_imputed, f = f_m1_mi)
+mi_fit_m2 <- lapply(seq_len(M_IMP), fit_imputed, f = f_m2_mi)
+mi_res <- bind_rows(
+  rubin(mi_fit_m1, "^lonely_m|^support_m") %>% mutate(model = "M1, MI"),
+  rubin(mi_fit_m2, "^lonely_m|^support_m") %>% mutate(model = "M2, MI"))
+rm(mi_fit_m1, mi_fit_m2)
+```
+
+```{r mi-show}
+cc_res <- apr_tab %>% filter(model %in% c("M1 adjusted", "M2 + possible mediators")) %>%
+  mutate(model = recode(model, `M1 adjusted` = "M1, complete cases",
+                        `M2 + possible mediators` = "M2, complete cases"),
+         n = ifelse(model == "M1, complete cases", sum(cc_main), sum(cc_med)))
+mi_cmp <- bind_rows(cc_res %>% mutate(term = sub("^Lonely: ", "lonely_m", sub("^Support: ", "support_m", term))),
+                    mi_res) %>%
+  mutate(term = sub("^lonely_m", "Lonely: ", sub("^support_m", "Support: ", term)),
+         ci = fmt_ci(est, lo, hi))
+kable(mi_cmp %>% select(term, model, ci) %>% pivot_wider(names_from = model, values_from = ci),
+      caption = "APR (95% CI): complete cases vs multiple imputation")
+kable(mi_cmp %>% filter(grepl("MI", model)) %>% transmute(model, term, n,
+                                                          `fraction of missing info` = round(fmi, 3)),
+      format.args = list(big.mark = ","), caption = "MI: sample size and fraction of missing information")
+mi_est <- function(mod, t) mi_cmp %>% filter(model == mod, term == t)
+```
+
+**Results.** Multiple imputation changes nothing of substance:
+
+* *Loneliness, M1.* The APR for always/usually lonely is
+  `r sprintf("%.2f", mi_est("M1, MI", "Lonely: Always/Usually")$est)` with
+  MI vs 3.91 with complete cases.
+* *Support, M1.* The APR for rarely/never is
+  `r sprintf("%.2f", mi_est("M1, MI", "Support: Rarely/Never")$est)` vs
+  1.95.
+* *M2.* The loneliness APR is
+  `r sprintf("%.2f", mi_est("M2, MI", "Lonely: Always/Usually")$est)` vs
+  2.39.
+* *Sample.* MI uses all `r format(sum(dom_fmd), big.mark = ",")` respondents
+  with an observed outcome. Complete cases use 61,056 (M1) and 56,831 (M2).
+
+The fractions of missing information are below 1% for these terms. That is
+expected: the exposures are fully observed in the domain, and the imputed
+covariates are only adjusters. Their imputed values hardly change the
+exposure coefficients.
+
+So neither the complete-case restriction nor the "Missing" income level
+drives the main results, provided the data are missing at random given the
+variables in the imputation model. MAR cannot be tested. Respondents who
+broke off the interview before the module are outside the domain altogether
+and are not addressed by MI (EDA Section 3). The traces show no trend
+across iterations, so 10 iterations per chain appear sufficient.
+
+# Summary
+
+1. **Main result (APR, M1).** Feeling lonely always or usually is associated
+   with about 3.9 times the prevalence of frequent mental distress (APR,
+   Poisson; standardized prevalence about 42% vs 10%, logistic), and lack of emotional support with about 2
+   times, each independently of the other and of demographic and
+   socioeconomic factors.
+2. **Possible mediators.** Adding depression diagnosis, physical health, sleep
+   and exercise reduces the loneliness APR to about 2.4. Part of the
+   association runs alongside these variables; the cross-sectional design
+   cannot separate mediation from shared causes or reverse causation.
+3. **OR vs APR.** The OR for the same contrast is about 8.3, more than twice
+   the APR, and changes differently across nested models (consistent with
+   non-collapsibility). The APR is therefore the primary measure; the
+   logistic models are kept as a check and for comparison.
+4. **Effect modification depends on the scale.** Relative to the least
+   lonely, loneliness is associated with a larger *ratio* at higher income
+   and with good support. The *absolute* excess prevalence:
+   * shows limited evidence of a difference by income (logistic p = 0.23,
+     Poisson p = 0.55), although the logistic point estimate is largest at
+     \$100k+;
+   * is larger with poor support, but the evidence is model-sensitive
+     (logistic p = 0.021, Poisson p = 0.068; same people, same
+     standardization population, same null hypothesis);
+   * falls with age (Poisson about 34 to 22 points, logistic about 40 to
+     23; p < 0.001 in both).
+
+   Both scales should be reported.
+5. **Robustness.** Results hardly change with the 19-state population,
+   without Georgia or the territories, with an age spline, with living alone
+   or (in two states) with sexual orientation added, or with multiple
+   imputation. Under multiple imputation the loneliness APR is 3.87, against
+   3.91 for complete cases, so the main result is close under both
+   missing-data approaches.
+6. **Model dependence.** For the most lonely, the Poisson and logistic
+   standardized prevalences differ: 36.0% vs 41.8%, a difference of 26.8 vs
+   32.1 points.
+   * Truncating the Poisson predictions above 1 moves the Poisson margin
+     from 36.0% to 35.6%, further from 41.8%, so it cannot explain the gap.
+   * By tenth of logistic risk, Poisson predicts less in tenths 1-9 and
+     more only in the top tenth.
+   * In the main-model sample, by tenth of fitted risk, the logistic model
+     is better calibrated (mean absolute error 0.44 vs 1.15 points).
+   * Decision: APRs from Poisson, absolute-scale results from the logistic
+     model, with the Poisson numbers alongside (Section 4.2).
+7. **Verification.** The estimator matches `svyglm()` + `svyrecvar()` for:
+   * the coefficients;
+   * every element of the covariance matrices;
+   * every standardized margin and contrast and its SE.
+
+   The checks cover four full-design models (M1 and M1 + lonely x support,
+   Poisson and logistic), which include all numbers planned for the
+   presentation. For the 14 statistics checked, the ratio of jackknife
+   (100 groups) to linearised SE is 0.96-1.09. The bootstrap attempt was
+   removed.
+8. **Still to do.** Cut the full report to the final length.
+
+# Presentation Notes
+
+**Script (about 45 seconds).**
+
+> We asked whether loneliness and lack of emotional support are associated
+> with frequent mental distress, meaning 14 or more mentally unhealthy days
+> in the past month. We used the 2025 BRFSS social determinants module in
+> the 14 jurisdictions where every questionnaire version asked it: 61,056
+> adults in the main model. Our main model is a survey-weighted modified
+> Poisson regression, which gives adjusted prevalence ratios and accounts for
+> the strata and weights. We adjust for demographics, socioeconomic status
+> and state. Adults who feel lonely always or usually have 3.9 times the
+> prevalence of frequent mental distress of those rarely or never lonely;
+> standardized to the same population, that is about 42 versus 10 percent.
+> Lack of support roughly doubles it. These are cross-sectional
+> associations, so we cannot say whether loneliness leads to distress or
+> distress to loneliness.
+
+**Likely questions.**
+
+1. *Why 14 jurisdictions, not all 19 that fielded the module?* In five
+   states one questionnaire version has no module answers at all, so
+   missingness there depends on the version received. Adding their
+   answering respondents (102,182 in the model) gives a loneliness APR of
+   3.83 vs 3.91, so the restriction changes little.
+2. *Why APRs and not odds ratios?* FMD is common (about 40% among the most
+   lonely after standardization), so the OR (8.3) is more than twice the APR
+   (3.9) and easily misread as "times as likely". The logistic model is kept
+   as a secondary analysis, and its standardized contrasts agree in
+   direction.
+3. *Is the effect bigger at high income or with good support?* Only on the
+   ratio scale. In percentage points the evidence of a difference by income
+   is limited, and the excess is larger with poor support, clearly so in the
+   logistic model (p = 0.02) and less so in the Poisson model (p = 0.07). Ratios grow where
+   the baseline is low, so we report both scales.
+4. *You wrote your own survey estimator. How do you know it is right?* It
+   reproduces `svyglm()` with the survey package's own variance routine:
+   coefficients to machine precision, and every covariance element,
+   standardized prevalence, difference and SE to about $10^{-5}$ or better,
+   in four full-design models. A delete-a-group jackknife (100 groups), which
+   uses no linear approximation, gives SEs 0.96 to 1.09 times ours for the
+   14 statistics checked.
+5. *Why is 42/10 not 3.9?* The 3.9 is the adjusted prevalence ratio from
+   the Poisson model. The 42% vs 10% are standardized prevalences from the
+   logistic model, whose ratio is 4.35. The two models agree except in the
+   highest-risk groups, where the logistic model fits the data better. We
+   report both and say which number comes from which model.
+
+```{r export, include=FALSE}
+# Small result objects for report/full_report.Rmd (no respondent-level data)
+in_cc <- cc_main
+wpct <- function(v, grp = NULL) {
+  d <- tibble(x = eda[[v]][in_cc], w = des$w[in_cc],
+              g = if (is.null(grp)) "All" else as.character(eda[[grp]][in_cc])) %>%
+    filter(!is.na(x))
+  d %>% group_by(g, x) %>% summarise(w = sum(w), n = n(), .groups = "drop_last") %>%
+    mutate(pct = 100 * w / sum(w)) %>% ungroup() %>%
+    transmute(variable = v, level = as.character(x), group = g, n, pct)
+}
+t1_vars <- c("age_group", "sex", "race", "education", "income4", "employment", "marital",
+             "support_m", "depression", "phys_group", "sleep_group", "exercise")
+table1 <- bind_rows(lapply(t1_vars, function(v) bind_rows(wpct(v), wpct(v, "lonely_m"))))
+table1_n <- bind_rows(tibble(group = "All", n = sum(in_cc)),
+                      tibble(group = levels(eda$lonely_m),
+                             n = as.vector(table(eda$lonely_m[in_cc])[levels(eda$lonely_m)])))
+crude <- bind_rows(svy_mean_by(des, "fmd", domain = in_cc),
+                   svy_mean_by(des, "fmd", "lonely_m", domain = in_cc),
+                   svy_mean_by(des, "fmd", "support_m", domain = in_cc))
+expo <- bind_rows(wpct("lonely_m"), wpct("support_m"))
+
+# Joint standardized prevalence for the 3 x 3 loneliness x support grid
+joint9 <- function(m) {
+  d <- des$data[m$ok, ]; tt <- delete.response(terms(m$fit)); w <- des$w[m$ok]
+  expand_grid(lonely = levels(eda$lonely_m), support = levels(eda$support_m)) %>%
+    rowwise() %>%
+    mutate(pm = {
+      nd <- d; nd$lonely_m <- factor(lonely, levels = levels(eda$lonely_m))
+      nd$support_m <- factor(support, levels = levels(eda$support_m))
+      X <- model.matrix(tt, model.frame(tt, nd, xlev = m$fit$xlevels))[, names(m$coef), drop = FALSE]
+      100 * sum(w * m$fam$linkinv(drop(X %*% m$coef))) / sum(w)
+    }) %>% ungroup()
+}
+joint <- bind_rows(joint9(em_fit$support) %>% mutate(model = "Poisson"),
+                   joint9(em_fit_logit$support) %>% mutate(model = "logistic"))
+
+results <- list(
+  created = Sys.time(),
+  n_file = nrow(eda), n_states14 = length(sdoh_states),
+  states14 = unname(state_names[as.character(sort(sdoh_states))]),
+  states5 = unname(state_names[as.character(sort(other5))]),
+  sample_steps = sample_steps, miss_vars = miss_vars,
+  table1 = table1, table1_n = table1_n, crude = crude, expo = expo,
+  apr_tab = apr_tab, apr_cov = exp_tab(p1, "^age_group|^sex|^race|^education|^income|^employment|^marital"),
+  or_tab = or_tab, side = side,
+  margins_tab = margins_tab, contr_tab = contr_tab,
+  contr_logit = margin_contrasts(mg_lon_logit, des),
+  margins_logit = margins_logit, contr_logit_tab = contr_logit_tab,
+  em_same = em_same, dd_tab = dd_tab,
+  fitted_gt1 = fitted_gt1, n_gt1 = sum(fitted(p1$fit) > 1), max_fitted = p1$max_fitted,
+  em_wald = em_wald, em_wald_logit = em_wald_logit,
+  em_tab = em_tab %>% select(-z), em_tab_logit = em_tab_logit %>% select(-z),
+  add_tests = add_tests, add_tests_logit = add_tests_logit, joint = joint,
+  gt1_tab = gt1_tab, gap_tab = gap_tab, cal_tab = cal_tab, cal_sum = cal_sum,
+  sens = sens, sens_wide = sens_wide,
+  mi_cmp = mi_cmp, mi_missing = mi_missing, M_IMP = M_IMP, MAXIT = MAXIT,
+  check_small = check_small, check_full = check_full, t_svy = t_svy, t_fast = t_fast,
+  val_coef = val_coef, val_marg_sum = val_marg_sum, jk_tab = jk_tab, G = G)
+dir.create(here("analysis", "results"), showWarnings = FALSE)
+saveRDS(results, here("analysis", "results", "model_results.rds"))
+```
+
+# References
+
+* Binder DA (1983). On the variances of asymptotically normal estimators from
+  complex surveys. *International Statistical Review* 51:279-292.
+* Zou G (2004). A modified Poisson regression approach to prospective studies
+  with binary data. *American Journal of Epidemiology* 159:702-706.
+* Centers for Disease Control and Prevention (2024). Loneliness, lack of social
+  and emotional support, and mental health issues - United States, 2022.
+  *MMWR* 73(24):539-545.
+* Graubard BI, Korn EL (1999). Predictive margins with survey data.
+  *Biometrics* 55:652-659.
+* Knol MJ, VanderWeele TJ (2012). Recommendations for presenting analyses of
+  effect modification and interaction. *International Journal of
+  Epidemiology* 41:514-520.
+* Kott PS (2001). The delete-a-group jackknife. *Journal of Official
+  Statistics* 17:521-526.
+* Rubin DB (1987). *Multiple Imputation for Nonresponse in Surveys.* Wiley.
+* van Buuren S, Groothuis-Oudshoorn K (2011). mice: Multivariate imputation
+  by chained equations in R. *Journal of Statistical Software* 45(3):1-67.

@@ -42,8 +42,8 @@ the explanatory variables (Section 11), the shape of the age, loneliness,
 support and sleep associations (Section 12), whether the loneliness gradient
 differs by sex, age or income (Section 13), sparse categories (Section 14) and
 differences between states, including a comparison with all 19 module states
-(Section 15). Sections 1-7 describe the *sample*;
-Sections 8-15 use the survey weights to describe the *population* of the 14
+(Section 15), and two candidate covariates for the models (Section 16). Sections 1-7 describe the *sample*;
+Sections 8-16 use the survey weights to describe the *population* of the 14
 states.
 
 # Read Data
@@ -67,10 +67,14 @@ vars <- c(
   "SLEPTIM1", "EXERANY2", "PHYSHLTH",
   # SDOH module: loneliness and emotional support
   "SDLONELY", "EMTSUPRT",
+  # candidate covariates for the models (checked in Section 16): number of
+  # adults in the household (landline / cell-phone wording) and sexual orientation
+  "NUMADULT", "HHADULT", "SOMALE", "SOFEMALE",
   # survey design + interview metadata (needed for weighted estimates)
   "_STATE", "_STSTR", "_PSU", "_LLCPWT", "DISPCODE", "QSTVER"
 )
 design_vars <- c("_STATE", "_STSTR", "_PSU", "_LLCPWT", "DISPCODE", "QSTVER")
+candidate_vars <- c("NUMADULT", "HHADULT", "SOMALE", "SOFEMALE")   # Section 16
 
 raw <- brfss %>%
   select(all_of(vars)) %>%
@@ -79,7 +83,9 @@ raw <- brfss %>%
 rm(brfss); invisible(gc())   # the full file uses ~800 MB of memory
 ```
 
-We keep 13 analysis variables plus 6 design/metadata variables. `_STATE`,
+We keep 13 analysis variables, 4 candidate covariates for the later models
+(household size and sexual orientation, examined in Section 16) and 6
+design/metadata variables. `_STATE`,
 `_STSTR` (strata), `_PSU` (primary sampling unit) and `_LLCPWT` (final
 raking weight) are required for any population estimate; `DISPCODE`
 (complete vs partial interview) and `QSTVER` (questionnaire version) are
@@ -115,7 +121,11 @@ clean <- raw %>%
     EXERANY2   = keep_valid(EXERANY2, 1:2),
     PHYSHLTH   = clean_days(PHYSHLTH),
     SDLONELY   = keep_valid(SDLONELY, 1:5),
-    EMTSUPRT   = keep_valid(EMTSUPRT, 1:5)
+    EMTSUPRT   = keep_valid(EMTSUPRT, 1:5),
+    NUMADULT   = keep_valid(NUMADULT, 1:99),   # landline: 1-5 = count, 6-99 = "6 or more"
+    HHADULT    = keep_valid(HHADULT, 1:76),    # cell phone: 1-76 = count; 77/99 = DK/refused
+    SOMALE     = keep_valid(SOMALE, 1:4),      # asked of men; 7/9 = DK/refused
+    SOFEMALE   = keep_valid(SOFEMALE, 1:4)     # asked of women
     # design variables are left unchanged
   )
 
@@ -134,7 +144,7 @@ recoding matches CDC's.
 # Missing Data
 
 ```{r missing}
-analysis_vars <- setdiff(vars, design_vars)
+analysis_vars <- setdiff(vars, c(design_vars, candidate_vars))   # candidates: Section 16
 
 missing_summary <- tibble(
   variable = analysis_vars,
@@ -329,7 +339,19 @@ eda <- clean %>%
                            "$50-100k" = c("$50-75k", "$75-100k"),
                            "$100k+"   = c("$100-150k", "$150-200k", "$200k+")),
     phys_group = cut(PHYSHLTH, breaks = c(-Inf, 0, 13, 30),
-                     labels = c("0 days", "1-13 days", "14-30 days"))
+                     labels = c("0 days", "1-13 days", "14-30 days")),
+
+    # --- candidate covariates for the models (Section 16) ---
+    # adults in household: NUMADULT on landline (QSTVER < 20), HHADULT on cell
+    phone = factor(ifelse(QSTVER < 20, "Landline", "Cell")),
+    hh_adults  = pmin(ifelse(QSTVER < 20, NUMADULT, HHADULT), 6),   # 6 = 6 or more
+    live_alone = factor(ifelse(hh_adults == 1, "Alone", "With other adults"),
+                        levels = c("With other adults", "Alone")),
+    # Pennsylvania's cell-phone household counts are implausible (Section 16)
+    hh_reliable = !(`_STATE` == 42 & QSTVER >= 20),
+    sex_orient = factor(ifelse(SEXVAR == 1, SOMALE, SOFEMALE), levels = 1:4,
+                        labels = c("Gay/lesbian", "Straight", "Bisexual",
+                                   "Something else"))
   )
 ```
 
@@ -1709,6 +1731,126 @@ category of loneliness somewhat, but not the outcome or the high-loneliness
 groups. This supports running the 19-state analysis as a sensitivity check
 (with state in the model), and keeping the 14 states as the main population.
 
+# Candidate Covariates: Household Size and Sexual Orientation
+
+**Why.** The closest earlier study (CDC, MMWR 2024;73(24), 2022 BRFSS)
+adjusted for two things that are not yet in our covariate list: the number of
+adults in the household and sexual orientation / gender identity. Both are
+plausible confounders. Living alone can lead to loneliness and is also linked
+to distress through other routes (e.g. finances, no one to help when ill);
+sexual-minority adults report more loneliness and more distress in that study.
+Before putting either into a model we check (i) that the variable is coded
+consistently, and (ii) in which of our 14 states it was asked. Gender identity
+is not in the 2025 public file at all, so it can only be a limitation.
+
+The household question differs by phone mode: landline respondents answer
+`NUMADULT` (1-5, then "6 or more"), cell-phone respondents `HHADULT` (a
+count). We combine them into `hh_adults` (capped at 6) and `live_alone`.
+
+```{r hh-check}
+dom <- eda$analysis_domain
+hh_state <- eda[dom, ] %>%
+  mutate(state = state_names[as.character(state)]) %>%
+  group_by(state, phone) %>%
+  summarise(n = n(), missing_pct = 100 * mean(is.na(hh_adults)),
+            alone_pct = 100 * mean(hh_adults == 1, na.rm = TRUE),
+            married_alone_pct = 100 * mean(hh_adults[marital %in% "Married"] == 1,
+                                           na.rm = TRUE),
+            .groups = "drop")
+kable(hh_state %>% filter(phone == "Cell") %>% arrange(desc(alone_pct)) %>% head(5),
+      digits = 1, caption = "Cell-phone respondents: share living alone (unweighted), top 5 states")
+kable(hh_state %>% filter(state == "Pennsylvania"), digits = 1,
+      caption = "Pennsylvania by phone mode")
+stopifnot(hh_state$alone_pct[hh_state$state == "Pennsylvania" & hh_state$phone == "Cell"] > 80)
+```
+
+Missingness is negligible (`r sprintf("%.1f", 100 * mean(is.na(eda$hh_adults[dom])))`%
+in the domain). But **Pennsylvania's cell-phone data are implausible**:
+`r round(hh_state$alone_pct[hh_state$state == "Pennsylvania" & hh_state$phone == "Cell"])`%
+of its cell-phone respondents are recorded as the only adult in the
+household, and so are
+`r round(hh_state$married_alone_pct[hh_state$state == "Pennsylvania" & hh_state$phone == "Cell"])`%
+of the *married* ones. In every other state about 20-30% of cell-phone
+respondents and 20-50% of (older) landline respondents live alone, and only
+3-9% of married respondents are recorded without another adult. Pennsylvania's landline answers look normal. The
+cause is not documented in the codebook; most likely the cell-phone item was
+recorded differently there. The flag `hh_reliable` marks Pennsylvania's
+cell-phone respondents
+(`r sprintf("%.1f%%", 100 * mean(!eda$hh_reliable[dom]))` of the domain
+respondents, `r sprintf("%.1f%%", 100 * sum(eda$weight[dom & !eda$hh_reliable]) / sum(eda$weight[dom]))`
+of its weighted population) as unreliable for household size.
+
+```{r hh-assoc}
+des$data <- eda
+dom_hh <- dom & eda$hh_reliable
+hh_assoc <- bind_rows(
+  svy_mean_by(des, "fmd", "live_alone", domain = dom_hh) %>% mutate(measure = "FMD"),
+  svy_mean_by(des, "lonely_any", "live_alone", domain = dom_hh) %>%
+    mutate(measure = "Lonely at least sometimes")
+)
+kable(hh_assoc %>% transmute(measure, level, n,
+                             `weighted % (95% CI)` = sprintf("%.1f (%.1f-%.1f)",
+                                                             100 * est, 100 * lo, 100 * hi)),
+      caption = "FMD and loneliness by living alone (domain without Pennsylvania cell phones)")
+
+eda$married01 <- as.integer(eda$marital == "Married")
+des$data <- eda
+kable(svy_mean_by(des, "married01", "live_alone", domain = dom_hh) %>%
+        transmute(level, `married, weighted %` = round(100 * est, 1)),
+      caption = "Share married, by living alone")
+```
+
+Living alone is associated with both exposure and outcome: adults who live
+alone are more often lonely
+(`r sprintf("%.0f%%", 100 * hh_assoc$est[hh_assoc$measure != "FMD" & hh_assoc$level == "Alone"])` vs
+`r sprintf("%.0f%%", 100 * hh_assoc$est[hh_assoc$measure != "FMD" & hh_assoc$level != "Alone"])`)
+and more often have FMD
+(`r sprintf("%.0f%%", 100 * hh_assoc$est[hh_assoc$measure == "FMD" & hh_assoc$level == "Alone"])` vs
+`r sprintf("%.0f%%", 100 * hh_assoc$est[hh_assoc$measure == "FMD" & hh_assoc$level != "Alone"])`),
+so it is a candidate confounder. It overlaps strongly with marital status,
+which is already in the covariate list, so its added value after marital
+status is an open question for the models. Because of Pennsylvania it cannot
+enter the main model without either dropping part of the population or treating Pennsylvania's cell-phone answers as unknown; we
+therefore use it in a **sensitivity model** restricted to `hh_reliable`.
+
+```{r so-check}
+so_state <- eda[dom, ] %>%
+  mutate(state = state_names[as.character(state)]) %>%
+  group_by(state) %>%
+  summarise(answered_pct = 100 * mean(!is.na(sex_orient)), .groups = "drop") %>%
+  arrange(desc(answered_pct))
+kable(head(so_state, 4), digits = 1,
+      caption = "Share of the domain with a sexual-orientation answer, by state (top 4)")
+
+so_states <- so_state$state[so_state$answered_pct > 50]
+dom_so <- dom & state_names[as.character(eda$state)] %in% so_states
+eda$lgb_other <- factor(ifelse(eda$sex_orient == "Straight", "Straight",
+                               "Gay/lesbian/bisexual/other"),
+                        levels = c("Straight", "Gay/lesbian/bisexual/other"))
+des$data <- eda
+so_assoc <- bind_rows(
+  svy_mean_by(des, "fmd", "lgb_other", domain = dom_so) %>% mutate(measure = "FMD"),
+  svy_mean_by(des, "lonely_any", "lgb_other", domain = dom_so) %>%
+    mutate(measure = "Lonely at least sometimes")
+)
+kable(so_assoc %>% transmute(measure, level, n,
+                             `weighted % (95% CI)` = sprintf("%.1f (%.1f-%.1f)",
+                                                             100 * est, 100 * lo, 100 * hi)),
+      caption = "FMD and loneliness by sexual orientation (states that asked it)")
+```
+
+Sexual orientation was asked in only **`r length(so_states)` of the 14
+states** (`r paste(so_states, collapse = " and ")`), covering
+`r sprintf("%.0f%%", 100 * mean(dom_so[dom]))` of the analysis domain. There
+the association is strong: gay, lesbian, bisexual and other non-straight
+adults are much more often lonely and have about twice the FMD prevalence. It
+is therefore a real candidate confounder, but it **cannot be in the main
+model**: restricting to the two states would drop most of the population, and
+a "not asked" category would simply duplicate the state indicators. We
+instead (i) check, within these two states, how much adding it changes the
+loneliness estimates (sensitivity model), and (ii) list it, with gender
+identity, as a limitation.
+
 # Summary and Implications
 
 What the data show, and what each finding means for the analysis that
@@ -1782,3 +1924,9 @@ follows:
     faster (`r sprintf("%.1f", t_fast)` s vs `r sprintf("%.0f", t_survey)` s for
     five domain means). This makes the hundreds of design-based domain
     estimates and contrasts above practical on the 356,000-record file.
+12. **Candidate covariates.** Living alone is related to both loneliness and
+    FMD, but Pennsylvania's cell-phone household counts are unusable, so it
+    enters only a sensitivity model (without those respondents). Sexual
+    orientation is strongly related to both, but was asked only in Hawaii and
+    Wisconsin; it is checked there in a sensitivity model and, with gender
+    identity (not in the file), listed as a limitation.

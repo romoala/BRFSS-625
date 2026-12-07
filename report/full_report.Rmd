@@ -1,0 +1,1091 @@
+---
+title: "Loneliness, Emotional Support and Frequent Mental Distress among Adults in 14 U.S. Jurisdictions"
+subtitle: "Evidence from the 2025 BRFSS Social Determinants of Health Module --- full-length report"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 6.5
+    fig_height: 3.6
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  - \usepackage[T1]{fontenc}
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "90%")
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(here)
+library(kableExtra)
+options(knitr.kable.NA = "")
+
+# All numbers come from analysis/model.Rmd, which saves them here.
+r <- readRDS(here("analysis", "results", "model_results.rds"))
+
+big  <- function(x) format(x, big.mark = ",")
+pct1 <- function(x) sprintf("%.1f%%", x)
+ci   <- function(e, l, h, d = 2) sprintf(paste0("%.", d, "f (95%% CI %.", d, "f--%.", d, "f)"), e, l, h)
+cit  <- function(e, l, h, d = 2) sprintf(paste0("%.", d, "f (%.", d, "f--%.", d, "f)"), e, l, h)
+pv   <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+pvt  <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+row_of <- function(tab, ...) { x <- filter(tab, ...); stopifnot(nrow(x) == 1); x }
+
+apr <- function(model, term) row_of(r$apr_tab, .data$model == !!model, .data$term == !!term)
+orr <- function(model, term) row_of(r$or_tab,  .data$model == !!model, .data$term == !!term)
+em  <- function(tab, mod, grp) row_of(tab, modifier == mod, group == grp)
+crude <- function(var, lv) row_of(r$crude, variable == var, level == lv)
+expo  <- function(var, lv) row_of(r$expo, variable == var, level == lv)$pct
+steps <- r$sample_steps$n
+
+a_lon  <- apr("M1 adjusted", "Lonely: Always/Usually")
+a_som  <- apr("M1 adjusted", "Lonely: Sometimes")
+a_sup  <- apr("M1 adjusted", "Support: Rarely/Never")
+a_sups <- apr("M1 adjusted", "Support: Sometimes")
+a0_lon <- apr("M0 crude", "Lonely: Always/Usually")
+a2_lon <- apr("M2 + possible mediators", "Lonely: Always/Usually")
+a1m2   <- apr("M1 on M2 sample", "Lonely: Always/Usually")
+o_lon  <- orr("M1 adjusted", "Lonely: Always/Usually")
+o0_lon <- orr("M0 crude", "Lonely: Always/Usually")
+mg     <- r$margins_tab
+mgp    <- function(ex, lv) row_of(mg, exposure == ex, level == lv)
+ctp    <- function(ex, lv) row_of(r$contr_tab, exposure == ex, level == lv)
+ctl    <- function(lv) row_of(r$contr_logit, level == lv)
+mgl    <- function(ex, lv) row_of(r$margins_logit, exposure == ex, level == lv)
+ctl2   <- function(ex, lv) row_of(r$contr_logit_tab, exposure == ex, level == lv)
+ddx    <- function(k, gr, mod) row_of(r$dd_tab, modifier == k, group == gr, model == mod)
+ddt    <- function(x) sprintf("%.1f points (95%% CI %.1f to %.1f)", x$dd, x$dd_lo, x$dd_hi)
+gt1    <- r$gt1_tab
+lgm    <- gt1[["logistic margin %"]]           # logistic margins, 3 loneliness scenarios
+sens   <- function(a) row_of(r$sens_wide, analysis == a)
+sens_est <- function(a, t) row_of(r$sens, analysis == a, term == t)
+mi     <- function(mod, t) row_of(r$mi_cmp, model == mod, term == t)
+tst    <- function(tab, k) tab$p[k]
+# keep the kable class after editing the LaTeX code (smaller font)
+small  <- function(k) kable_styling(k, latex_options = "scale_down", font_size = 9)
+t1p    <- function(v, lv, g) row_of(r$table1, variable == v, level == lv, group == g)$pct
+shared <- 100 * (1 - log(a2_lon$est) / log(a1m2$est))
+```
+
+\newpage
+
+# Abstract {-}
+
+**Background.** Loneliness and lack of social and emotional support have
+been linked to poor mental health, but most population estimates use odds
+ratios for a common outcome. They also rarely ask whether the association
+differs between groups on both the relative and the absolute scale. The 2025
+Behavioral Risk Factor Surveillance System (BRFSS) asked "How often do you
+feel lonely?" in an optional module, a wording introduced in 2023 that
+asks about loneliness directly rather than social isolation.
+
+**Methods.** We analysed adults in the `r r$n_states14` jurisdictions in which
+every questionnaire version of the 2025 Social Determinants of Health module
+collected responses (`r big(steps[4])` respondents in the main model).
+
+* *Outcome.* Frequent mental distress (FMD): 14 or more mentally unhealthy
+  days in the past 30.
+* *Exposures.* Loneliness and receipt of needed emotional support, each in
+  three levels.
+* *Main model.* A survey-weighted modified Poisson regression gave adjusted
+  prevalence ratios (APRs). It adjusted for age, sex, race and ethnicity,
+  education, income, employment, marital status and jurisdiction.
+* *Absolute scale.* Standardized (predicted) prevalences and their
+  differences came from the corresponding survey-weighted logistic model.
+  Throughout, ratios are Poisson APRs and percentages or percentage-point
+  differences are logistic standardized prevalences unless stated
+  otherwise.
+* *Secondary and further analyses.* Logistic regression gave odds ratios
+  (ORs). Effect modification by income, support and age was assessed on
+  both scales. Sensitivity analyses covered the population, the coding,
+  the covariates and multiple imputation. The design-based estimator,
+  written for this project, was validated against the R `survey` package
+  and a delete-a-group jackknife.
+
+**Results.** The weighted prevalence of FMD was
+`r pct1(100 * crude("overall", "All")$est)`.
+
+* *Loneliness.* Adults who felt lonely always or usually
+  (`r pct1(expo("lonely_m", "Always/Usually"))` of the population) had
+  `r ci(a_lon$est, a_lon$lo, a_lon$hi)` times the prevalence of FMD of those
+  rarely or never lonely. Standardized to the same population (logistic
+  model), the prevalence was `r pct1(lgm[3])` vs `r pct1(lgm[1])`.
+* *Support.* Receiving needed support rarely or never was associated with
+  an APR of `r ci(a_sup$est, a_sup$lo, a_sup$hi)`, independently of
+  loneliness.
+* *Odds ratios.* The corresponding OR for loneliness was
+  `r sprintf("%.1f", o_lon$est)`, more than twice the APR.
+* *Effect modification by income and support.* On the relative scale, the
+  loneliness gradient was steeper at higher income and with good support.
+  On the absolute scale the evidence of a difference by income was limited.
+  The excess was larger, not smaller, with poor support, but the strength
+  of this evidence depended on the working model.
+* *Effect modification by age.* The absolute excess fell with age.
+* *Robustness.* Estimates were stable across all sensitivity analyses.
+
+**Conclusions.** Frequent loneliness marks a group with roughly four times
+the prevalence of frequent mental distress, about 30 extra percentage points.
+Whether the association "differs" between groups depends on the scale, so
+both scales should be reported. The data are cross-sectional and do not
+establish the direction of the association.
+
+\newpage
+
+# Introduction
+
+Loneliness, the distressing feeling that one's social relationships are
+inadequate, is distinct from social isolation, an objective lack of contact.
+Both are associated with higher mortality (Holt-Lunstad et al., 2015), and
+in 2023 the U.S. Surgeon General issued an advisory describing loneliness
+and isolation as a public-health concern (Office of the Surgeon General,
+2023). Emotional support, the perception that
+one gets the support one needs, is a related but different resource: a
+person can feel lonely despite adequate support, or well-connected without
+it.
+
+The closest population-based study is the CDC report on the 2022 BRFSS
+(Centers for Disease Control and Prevention, 2024). It used the 2022 Social
+Determinants and Health Equity module (26 states, about 219,000 adults) and
+log-linear models with robust variances. Adults who reported feeling
+socially isolated had an APR of 3.05 for FMD, and those lacking social and
+emotional support an APR of 2.6. That study used binary exposures. Its
+isolation item was later replaced. Since 2023 the module asks directly
+"How often do you feel lonely?", which measures the subjective experience
+rather than isolation.
+
+Three questions motivate this report.
+
+1. *Size of the association in 2025.* With the new loneliness item and
+   graded (three-level) exposures, how strongly are loneliness and lack of
+   support associated with FMD, adjusted for each other and for
+   socio-demographic factors?
+2. *Choice of measure.* FMD is common, especially among lonely adults.
+   Odds ratios then overstate prevalence ratios considerably, and they are
+   not collapsible. We therefore use APRs as the primary measure, report ORs
+   as a secondary measure, and document how far the two diverge.
+3. *Does the association differ between groups?* Effect modification by
+   income, emotional support and age was pre-specified after the exploratory
+   analysis. Whether a gradient is "stronger" in one group depends on
+   whether it is measured as a ratio or as a difference in prevalence
+   (Knol and VanderWeele, 2012). We report both scales.
+
+Because the data are cross-sectional, all results are associations.
+Loneliness may contribute to distress, distress may make people feel lonely,
+and both may share causes; the analysis does not separate these.
+
+# Methods
+
+## Data source and design
+
+The BRFSS is an annual telephone survey (landline and cellular) of
+non-institutionalized adults aged 18 and over, conducted by state health
+departments with the CDC. The 2025 public-use file contains
+`r big(r$n_file)` respondents. The sample is stratified (`_STSTR`); in 2025
+each respondent is its own primary sampling unit (`_PSU`). The final weight
+(`_LLCPWT`) combines the design weight with raking to population margins.
+All estimates in this report use the weight, the strata and the PSUs.
+Subgroups are analysed as domains of the full design, so variances reflect
+the full sample design.
+
+## Study population
+
+The Social Determinants of Health and Health-Related Social Needs module,
+which contains the two exposure items, is optional. Nineteen jurisdictions
+have module responses.
+
+* *Main population.* In `r r$n_states14` of them (`r paste(r$states14, collapse = ", ")`),
+  every questionnaire version collected responses, so every respondent was
+  meant to be asked the module.
+* *Excluded states.* In the other five
+  (`r paste(r$states5, collapse = ", ")`), one questionnaire version has no
+  module responses at all (138--445 respondents per state). There,
+  missingness depends on the version a respondent happened to receive.
+
+The main analysis uses the `r r$n_states14` jurisdictions; adding the five
+states is a sensitivity analysis. Table \ref{tab:flow} shows how the
+analysis sample is formed.
+
+* *Answered both items.* Of `r big(steps[1])` respondents in the
+  `r r$n_states14` jurisdictions, `r big(steps[2])` answered both module
+  items. The others are individual non-respondents: the interview ended
+  before the module, or the answer was "don't know" or refused.
+* *Outcome and covariates.* After excluding
+  `r big(steps[2] - steps[3])` respondents with missing FMD and
+  `r big(steps[3] - steps[4])` with a missing covariate, the main analysis
+  sample contains `r big(steps[4])` adults. The same sample is used for
+  every main, interaction and logistic model.
+* *Mediator analysis.* The analysis that adds possible mediators uses
+  `r big(steps[5])` respondents with these variables complete.
+
+```{r flow}
+kable(tibble(Step = c("Respondents in the 14 jurisdictions",
+                      "Answered both module items (analysis domain)",
+                      "+ outcome (FMD) observed",
+                      "+ all M1 covariates observed (main analysis sample)",
+                      "+ possible mediators observed (M2 sample)"),
+             n = big(steps), `FMD cases` = big(r$sample_steps$fmd_events)),
+      format = "latex", booktabs = TRUE, label = "flow",
+      caption = "Formation of the analysis sample (unweighted counts)")
+```
+
+## Measures
+
+**Outcome.** FMD is the BRFSS calculated variable `_MENT14D` = 3: 14 or more
+of the past 30 days on which mental health, "which includes stress,
+depression, and problems with emotions", was not good. FMD is a standard
+indicator of population mental health. It is a symptom-days measure, not a
+diagnosis.
+
+**Exposures.** Both module items have five response options (always,
+usually, sometimes, rarely, never).
+
+* *Loneliness* (`SDLONELY`): "How often do you feel lonely?"
+* *Emotional support* (`EMTSUPRT`): "How often do you get the social and
+  emotional support you need?"
+
+In the exploratory analysis neither item had a linear relation with FMD,
+and the end categories were sparse. Each item was therefore collapsed to
+three levels, with the most favourable level as reference: loneliness rarely
+or never / sometimes / always or usually, and support always or usually /
+sometimes / rarely or never. A binary coding matching the 2022 CDC report
+was used as a sensitivity analysis.
+
+**Covariates (model M1).** The adjustment set was chosen as likely
+confounders identified in the exploratory analysis:
+
+* age (18--29, 30--39, 40--49, 50--59, 60--69, 70+);
+* sex;
+* race and ethnicity (five groups);
+* education (four levels);
+* household income (eleven groups, plus a "missing" category);
+* employment status (eight categories);
+* marital status (six categories);
+* jurisdiction (fixed effects).
+
+**Possible mediators (model M2).** Ever told of a depressive disorder,
+physically unhealthy days (0, 1--13, 14--30), usual hours of sleep
+(5 or fewer, 6, 7--8, 9, 10 or more) and any leisure-time exercise in the
+past 30 days. These may lie on the pathway between loneliness and
+distress, may share causes with both, or may be consequences of distress.
+They are therefore not part of the main adjustment set.
+
+## Statistical analysis
+
+**Primary measure: adjusted prevalence ratios.** The main model (M1) is a
+Poisson regression with a log link for the binary outcome. Its coefficients
+are log prevalence ratios. Because a binary outcome is not Poisson
+distributed, standard errors come from the robust (sandwich) variance, the
+"modified Poisson" approach (Zou, 2004). With survey data the sandwich is
+computed by Taylor linearisation over strata and PSUs (Binder, 1983). The
+coefficients are estimated with the survey weights. Three nested models were
+fitted:
+
+* *M0:* both exposures only;
+* *M1:* M0 plus the covariates (main model);
+* *M2:* M1 plus the possible mediators.
+
+M0 and M1 use the same sample. For the M1 to M2 comparison, M1 was refitted
+on the M2 sample, so that changes reflect the added variables rather than
+the smaller sample.
+
+**Standardized prevalences.** Ratios do not show how common the outcome
+is. Predictive margins (Graubard and Korn, 1999) express the association
+as prevalences.
+
+1. For every respondent in the analysis sample, the exposure is set to
+   one level, with the other covariates as observed.
+2. Each person's probability of FMD is predicted from the fitted model.
+3. The predictions are averaged with the survey weights.
+
+Repeating this for each exposure level gives standardized prevalences for
+the same population. Their ratio and difference are the marginal prevalence
+ratio and the percentage-point difference. Their variances combine the
+uncertainty of the weighted average and of the coefficients.
+
+**Logistic models: odds ratios and the absolute scale.** The same models
+were fitted by survey-weighted logistic regression. Their odds ratios are a
+secondary measure. The logistic model always predicts probabilities between
+0 and 1, whereas the Poisson working model can predict values above 1 for
+high-risk covariate patterns.
+
+**Which model gives which number.** The choice was made after comparing the
+two models (Section \ref{model-dependence}):
+
+* *Relative scale:* adjusted prevalence ratios from the Poisson model, as
+  pre-specified;
+* *Absolute scale:* standardized prevalences and percentage-point
+  differences from the logistic model, with the Poisson values reported
+  alongside.
+
+Every number in the text and tables is labelled with its model.
+
+**Effect modification.** Interactions of loneliness with income (four
+reported groups and a missing category), emotional support (three levels)
+and age (18--39, 40--64, 65+) were added to M1 one at a time.
+
+* *Multiplicative scale.* A Wald chi-square test of all interaction terms
+  tests whether the APRs (or ORs) are equal across groups.
+* *Additive scale.* Within each group, the standardized prevalence of FMD
+  was computed for the most and the least lonely, and their difference
+  compared across groups with a Wald test. The null hypothesis is that this
+  difference is the same in every group. The test was run with both working
+  models on the same respondents and the same standardization population
+  within each group, so the two versions differ only in the link function.
+
+Following Knol and VanderWeele (2012), both scales are reported. Three
+modifiers were pre-specified; tests were not adjusted for multiplicity.
+
+**Sensitivity analyses.** Each varies one decision:
+
+* all 19 module jurisdictions;
+* excluding Georgia, whose sleep data are half missing;
+* excluding Guam and Puerto Rico;
+* age as a natural spline (4 df);
+* binary exposures as in the 2022 CDC report;
+* adding living alone (excluding Pennsylvania's cell-phone sample, whose
+  household counts are implausible);
+* adding sexual orientation (asked only in Hawaii and Wisconsin).
+
+**Missing data.** The main analysis uses complete cases and keeps missing
+income as its own category. As a sensitivity analysis, missing covariates,
+mediators and income were multiply imputed by chained equations (van Buuren
+and Groothuis-Oudshoorn, 2011) for all `r big(steps[3])` domain respondents
+with an observed outcome.
+
+* *Imputations.* `r r$M_IMP` imputations, with `r r$MAXIT` iterations per
+  chain.
+* *Imputation models.* They included the outcome, both exposures, age, sex,
+  jurisdiction and the log survey weight.
+* *Pooling.* Rubin's rules (Rubin, 1987).
+
+**Computation and validation.** The design-based regression, predictive
+margins and contrasts were implemented in R for this project. Linearised
+variances were computed with vectorised PSU and stratum sums. The
+implementation was validated in three ways.
+
+1. *Coefficients and covariance matrices.* We compared all coefficients and
+   every element of the covariance matrices with `survey::svyglm()`
+   (Lumley, 2004).
+2. *Standardized prevalences.* We compared every standardized prevalence,
+   difference and ratio, and its standard error, with an independent
+   computation from `svyglm()` influence functions and the `survey`
+   package's variance routine.
+3. *Linearisation approximation.* We compared the linearised standard
+   errors with a delete-a-group jackknife with 100 groups (Kott, 2001),
+   which involves no linear approximation.
+
+Details are in Appendix A. All analyses used R.
+
+# Results
+
+## Sample characteristics
+
+The weighted prevalence of FMD in the analysis sample was
+`r pct1(100 * crude("overall", "All")$est)`.
+
+* *Loneliness.* `r pct1(expo("lonely_m", "Always/Usually"))` of adults
+  felt lonely always or usually and `r pct1(expo("lonely_m", "Sometimes"))`
+  sometimes.
+* *Support.* `r pct1(expo("support_m", "Rarely/Never"))` received the
+  emotional support they needed rarely or never, and
+  `r pct1(expo("support_m", "Sometimes"))` only sometimes.
+
+Table \ref{tab:t1} describes the sample by loneliness. Compared with adults
+who were rarely or never lonely, the most lonely were:
+
+* *younger:* `r pct1(t1p("age_group", "18-29", "Always/Usually"))` aged 18--29 vs
+  `r pct1(t1p("age_group", "18-29", "Rarely/Never"))`;
+* *less often married:* `r pct1(t1p("marital", "Married", "Always/Usually"))`
+  vs `r pct1(t1p("marital", "Married", "Rarely/Never"))`;
+* *more often unable to work:* `r pct1(t1p("employment", "Unable to work", "Always/Usually"))`
+  vs `r pct1(t1p("employment", "Unable to work", "Rarely/Never"))`;
+* *more often in the lowest income group:* below \$25,000,
+  `r pct1(t1p("income4", "<$25k", "Always/Usually"))` vs
+  `r pct1(t1p("income4", "<$25k", "Rarely/Never"))`;
+* *much more likely to report:*
+  - support rarely or never: `r pct1(t1p("support_m", "Rarely/Never", "Always/Usually"))`
+    vs `r pct1(t1p("support_m", "Rarely/Never", "Rarely/Never"))`;
+  - a depression diagnosis: `r pct1(t1p("depression", "Yes", "Always/Usually"))`
+    vs `r pct1(t1p("depression", "Yes", "Rarely/Never"))`;
+  - 14 or more physically unhealthy days: `r pct1(t1p("phys_group", "14-30 days", "Always/Usually"))`
+    vs `r pct1(t1p("phys_group", "14-30 days", "Rarely/Never"))`;
+  - five hours of sleep or less: `r pct1(t1p("sleep_group", "<=5 h", "Always/Usually"))`
+    vs `r pct1(t1p("sleep_group", "<=5 h", "Rarely/Never"))`.
+
+These differences are why adjustment matters, and why the possible
+mediators are analysed separately.
+
+```{r table1}
+lab <- c(age_group = "Age", sex = "Sex", race = "Race and ethnicity",
+         education = "Education", income4 = "Household income", employment = "Employment",
+         marital = "Marital status", support_m = "Emotional support",
+         depression = "Ever told depressive disorder", phys_group = "Physically unhealthy days",
+         sleep_group = "Usual sleep", exercise = "Any exercise, past 30 days")
+grp <- c("All", "Rarely/Never", "Sometimes", "Always/Usually")
+t1 <- r$table1 %>%
+  mutate(group = factor(group, grp), pct = sprintf("%.1f", pct)) %>%
+  select(variable, level, group, pct) %>%
+  pivot_wider(names_from = group, values_from = pct) %>%
+  mutate(variable = factor(variable, names(lab))) %>% arrange(variable) %>%
+  group_by(variable) %>% mutate(Characteristic = ifelse(row_number() == 1, lab[as.character(variable)], "")) %>%
+  ungroup() %>% select(Characteristic, Level = level, all_of(grp))
+nn <- r$table1_n$n[match(grp, r$table1_n$group)]
+names(t1)[3:6] <- c("All", "Rarely/never", "Sometimes", "Always/usually")
+kable(t1, format = "latex", booktabs = TRUE, longtable = TRUE, label = "t1",
+      caption = sprintf("Weighted characteristics (column \\%%) of the analysis sample, overall and by frequency of loneliness. Unweighted n: all %s; rarely/never %s; sometimes %s; always/usually %s. Possible mediators are shown among respondents with the variable observed.", big(nn[1]), big(nn[2]), big(nn[3]), big(nn[4]))) %>%
+  kable_styling(font_size = 9, latex_options = "repeat_header")
+```
+
+## Crude prevalence of FMD
+
+The weighted prevalence of FMD rose steeply with loneliness:
+
+* `r pct1(100 * crude("lonely_m", "Rarely/Never")$est)` among adults rarely
+  or never lonely;
+* `r pct1(100 * crude("lonely_m", "Sometimes")$est)` among those lonely
+  sometimes;
+* `r pct1(100 * crude("lonely_m", "Always/Usually")$est)`
+  (`r sprintf("%.1f--%.1f", 100 * crude("lonely_m", "Always/Usually")$lo, 100 * crude("lonely_m", "Always/Usually")$hi)`)
+  among those lonely always or usually.
+
+It also rose as support declined:
+`r pct1(100 * crude("support_m", "Always/Usually")$est)`,
+`r pct1(100 * crude("support_m", "Sometimes")$est)` and
+`r pct1(100 * crude("support_m", "Rarely/Never")$est)` for support always or
+usually, sometimes, and rarely or never.
+
+## Adjusted prevalence ratios
+
+Table \ref{tab:apr} shows the nested models.
+
+* *Loneliness in M1.* Adults lonely always or usually had
+  `r ci(a_lon$est, a_lon$lo, a_lon$hi)` times the prevalence of FMD of those
+  rarely or never lonely. Those lonely sometimes had
+  `r ci(a_som$est, a_som$lo, a_som$hi)` times. Each comparison is between
+  people with the same support level, age group, sex, race and ethnicity,
+  education, income, employment, marital status and jurisdiction.
+* *Support in M1.* Receiving needed support rarely or never was associated
+  with `r ci(a_sup$est, a_sup$lo, a_sup$hi)` times the prevalence, and
+  sometimes with `r ci(a_sups$est, a_sups$lo, a_sups$hi)` times, at the
+  same level of loneliness.
+* *Effect of adjustment.* It reduced the loneliness APR from
+  `r sprintf("%.2f", a0_lon$est)` (M0) to `r sprintf("%.2f", a_lon$est)`.
+  The covariates account for part of the crude gradient, but most of it
+  remains.
+* *Possible mediators.* Adding depression diagnosis, physical health, sleep
+  and exercise (M2) reduced the loneliness APR to
+  `r ci(a2_lon$est, a2_lon$lo, a2_lon$hi)`. On the same respondents M1 gives
+  `r sprintf("%.2f", a1m2$est)`, so the drop reflects the added variables,
+  not the change of sample. A substantial association remained in M2.
+
+```{r apr}
+tab <- r$apr_tab %>% filter(model != "M1 on M2 sample") %>%
+  transmute(model, term, v = cit(est, lo, hi)) %>%
+  pivot_wider(names_from = model, values_from = v) %>%
+  mutate(term = sub("Lonely: ", "Lonely ", sub("Support: ", "Support ", term)))
+kable(tab, format = "latex", booktabs = TRUE, label = "apr",
+      col.names = c("", "M0: exposures only", "M1: adjusted", "M2: + possible mediators"),
+      caption = "Adjusted prevalence ratios (95\\% CI) of frequent mental distress, survey-weighted modified Poisson regression. References: lonely rarely/never; support always/usually. M0 and M1: n = 61,056; M2: n = 56,831.")
+```
+
+Among the covariates (Appendix Table \ref{tab:cov}), the strongest
+correlates were:
+
+* being unable to work (APR `r sprintf("%.2f", row_of(r$apr_cov, term == "employmentUnable to work")$est)`);
+* recent unemployment (`r sprintf("%.2f", row_of(r$apr_cov, term == "employmentUnemployed <1yr")$est)`);
+* female sex (`r sprintf("%.2f", row_of(r$apr_cov, term == "sexFemale")$est)`);
+* age: FMD declined steadily after age 50.
+
+After adjustment, the association with income was weak.
+
+## Standardized prevalences
+
+Figure \ref{fig:margins} and Table \ref{tab:margins} give the standardized
+prevalences: the prevalence of FMD expected if every adult in the sample
+had a given level of loneliness (or support), with their other
+characteristics unchanged.
+
+* *Logistic model.* Standardized prevalence was `r pct1(lgm[1])` for
+  everyone rarely or never lonely and `r pct1(lgm[3])` for everyone always or
+  usually lonely. That is a difference of
+  `r sprintf("%.1f", ctl("Always/Usually")$diff_pp)` percentage points
+  (`r sprintf("%.1f--%.1f", ctl("Always/Usually")$diff_lo, ctl("Always/Usually")$diff_hi)`).
+* *Poisson model.* The corresponding figures are
+  `r pct1(100 * mgp("Loneliness", "Rarely/Never")$pm)` and
+  `r pct1(100 * mgp("Loneliness", "Always/Usually")$pm)`, a difference of
+  `r sprintf("%.1f", ctp("Loneliness", "Always/Usually")$diff_pp)` points
+  (`r sprintf("%.1f--%.1f", ctp("Loneliness", "Always/Usually")$diff_lo, ctp("Loneliness", "Always/Usually")$diff_hi)`).
+* *Agreement.* The two models agree closely for the "sometimes" level
+  (`r pct1(lgm[2])` vs `r pct1(100 * mgp("Loneliness", "Sometimes")$pm)`)
+  and differ only for the highest-risk level (Section \ref{model-dependence}).
+* *Support (logistic).* Standardized prevalence was
+  `r pct1(100 * mgl("Emotional support", "Always/Usually")$pm)` with support
+  always or usually and `r pct1(100 * mgl("Emotional support", "Rarely/Never")$pm)`
+  with support rarely or never, a difference of
+  `r sprintf("%.1f", ctl2("Emotional support", "Rarely/Never")$diff_pp)` points
+  (`r sprintf("%.1f--%.1f", ctl2("Emotional support", "Rarely/Never")$diff_lo, ctl2("Emotional support", "Rarely/Never")$diff_hi)`).
+  The Poisson values were
+  `r pct1(100 * mgp("Emotional support", "Always/Usually")$pm)` and
+  `r pct1(100 * mgp("Emotional support", "Rarely/Never")$pm)`
+  (`r sprintf("%.1f", ctp("Emotional support", "Rarely/Never")$diff_pp)` points).
+
+These standardized values are lower than the crude prevalence among the
+most lonely (`r pct1(100 * crude("lonely_m", "Always/Usually")$est)`). They
+apply the covariate distribution of the whole population rather than that
+of the lonely, who more often have other risk factors.
+
+```{r margins-fig, fig.cap = "\\label{fig:margins}Standardized prevalence of FMD by level of each exposure, from M1, with 95\\% CI. Logistic margins are used for the absolute scale; Poisson margins are shown for comparison. Contrasts are in Table \\ref{tab:margins}."}
+m_p <- mg %>% transmute(exposure, level, model = "Poisson", pm = 100 * pm, lo = 100 * lo, hi = 100 * hi)
+m_l <- r$margins_logit %>% transmute(exposure, level, model = "logistic", pm = 100 * pm,
+                                     lo = 100 * lo, hi = 100 * hi)
+dd <- bind_rows(m_p, m_l) %>% mutate(level = factor(level, unique(c(m_p$level))),
+                                     exposure = factor(exposure, c("Loneliness", "Emotional support")))
+ggplot(dd, aes(level, pm, colour = model)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4), na.rm = TRUE) +
+  geom_point(position = position_dodge(width = 0.4)) +
+  facet_wrap(~ exposure, scales = "free_x") +
+  scale_colour_manual(values = c(Poisson = "#2C7BB6", logistic = "#D7191C")) +
+  labs(x = NULL, y = "Standardized FMD prevalence, %", colour = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+```{r margins-tab}
+mt <- bind_rows(
+  r$contr_tab %>% transmute(Exposure = exposure, Level = level, Model = "Poisson",
+                            `Marginal PR` = cit(ratio, ratio_lo, ratio_hi),
+                            `Difference, pp` = cit(diff_pp, diff_lo, diff_hi, 1)),
+  r$contr_logit_tab %>% transmute(Exposure = exposure, Level = level, Model = "logistic",
+                              `Marginal PR` = cit(ratio, ratio_lo, ratio_hi),
+                              `Difference, pp` = cit(diff_pp, diff_lo, diff_hi, 1))) %>%
+  arrange(Exposure != "Loneliness", Level, Model)
+kable(mt, format = "latex", booktabs = TRUE, label = "margins",
+      caption = "Contrasts of standardized prevalences with the reference level (95\\% CI), from M1. Logistic rows give the absolute-scale results of this report; Poisson rows are for comparison. The Poisson marginal PR equals the APR.")
+```
+
+## Odds ratios
+
+The logistic models tell the same qualitative story, with much larger
+numbers (Table \ref{tab:or}).
+
+* *Size.* The OR for loneliness always or usually in M1 was
+  `r ci(o_lon$est, o_lon$lo, o_lon$hi)`, compared with an APR of
+  `r sprintf("%.2f", a_lon$est)`.
+* *Why.* An OR compares odds, $p/(1-p)$, and exceeds the prevalence ratio
+  by the factor $(1-p_0)/(1-p_1)$. That factor is large when the outcome is
+  common among the exposed, as here.
+* *Behaviour across nested models.* From M0 to M1 the OR fell by
+  `r sprintf("%.0f%%", 100 * (1 - o_lon$est / o0_lon$est))` and the APR by
+  `r sprintf("%.0f%%", 100 * (1 - a_lon$est / a0_lon$est))`. This is
+  consistent with the non-collapsibility of the OR (Greenland et al.,
+  1999), although the two models also differ in form.
+* *Interpretation.* Reading the OR of about 8 as "eight times as likely"
+  would substantially overstate the association.
+
+```{r or}
+tab <- r$side %>% transmute(measure, model, term = sub("Lonely: ", "Lonely ", term), est = sprintf("%.2f", est)) %>%
+  pivot_wider(names_from = model, values_from = est)
+kable(tab, format = "latex", booktabs = TRUE, label = "or",
+      col.names = c("Measure", "Loneliness level", "M0", "M1", "M2"),
+      caption = "Prevalence ratios and odds ratios for loneliness across the nested models (reference: rarely/never).")
+```
+
+## Effect modification
+
+On the multiplicative scale, all three interactions were statistically
+significant in the Poisson models (Table \ref{tab:emtests}):
+
+* income: `r pv(r$em_wald$p[1])`;
+* support: `r pv(r$em_wald$p[2])`;
+* age: `r pv(r$em_wald$p[3])`.
+
+On the odds-ratio scale, income was `r pv(r$em_wald_logit$p[1])`, support
+`r pv(r$em_wald_logit$p[2])` and age `r pv(r$em_wald_logit$p[3])`. The
+additive scale gave a different picture (Table \ref{tab:em},
+Figure \ref{fig:em}).
+
+* **Income.** The APR for the most vs least lonely rose with income:
+  `r sprintf("%.2f", em(r$em_tab, "income", "<$25k")$ratio)` in the lowest
+  group and `r sprintf("%.2f", em(r$em_tab, "income", "$100k+")$ratio)` in
+  the highest. This mirrors the baseline: standardized FMD (logistic) among
+  the least lonely fell from `r pct1(em(r$em_tab_logit, "income", "<$25k")$pm_low)` to
+  `r pct1(em(r$em_tab_logit, "income", "$100k+")$pm_low)`, while among the most
+  lonely it stayed between
+  `r sprintf("%.0f", min(filter(r$em_tab_logit, modifier == "income")$pm_high))` and
+  `r sprintf("%.0f%%", max(filter(r$em_tab_logit, modifier == "income")$pm_high))`
+  in every group. In percentage points the
+  excess associated with loneliness was broadly similar across income
+  groups. The logistic point estimate was largest for incomes of \$100,000
+  or more (`r sprintf("%.1f", em(r$em_tab_logit, "income", "$100k+")$diff_pp)`
+  vs about 31 points elsewhere; difference from the lowest income group
+  `r ddt(ddx("income", "$100k+", "logistic"))`), but the overall evidence of
+  a difference across the four groups was limited (logistic
+  `r pv(tst(r$add_tests_logit, 1))`, Poisson `r pv(tst(r$add_tests, 1))`).
+* **Emotional support.** The APR for loneliness was much larger among
+  well-supported adults
+  (`r sprintf("%.2f", em(r$em_tab, "support", "Always/Usually")$ratio)`)
+  than among those with support sometimes
+  (`r sprintf("%.2f", em(r$em_tab, "support", "Sometimes")$ratio)`) or
+  rarely or never (`r sprintf("%.2f", em(r$em_tab, "support", "Rarely/Never")$ratio)`).
+  On the absolute scale the excess was *larger* with poor support:
+  - logistic: `r sprintf("%.1f", em(r$em_tab_logit, "support", "Always/Usually")$diff_pp)`,
+    `r sprintf("%.1f", em(r$em_tab_logit, "support", "Sometimes")$diff_pp)` and
+    `r sprintf("%.1f", em(r$em_tab_logit, "support", "Rarely/Never")$diff_pp)`
+    points, `r pv(tst(r$add_tests_logit, 2))`;
+  - Poisson: `r sprintf("%.1f", em(r$em_tab, "support", "Always/Usually")$diff_pp)`,
+    `r sprintf("%.1f", em(r$em_tab, "support", "Sometimes")$diff_pp)` and
+    `r sprintf("%.1f", em(r$em_tab, "support", "Rarely/Never")$diff_pp)`,
+    `r pv(tst(r$add_tests, 2))`.
+
+  Relative to the well-supported, the excess was larger by
+  `r ddt(ddx("support", "Sometimes", "logistic"))` with support sometimes
+  and by `r ddt(ddx("support", "Rarely/Never", "logistic"))` with support
+  rarely or never (logistic). The Poisson values were
+  `r ddt(ddx("support", "Sometimes", "Poisson"))` and
+  `r ddt(ddx("support", "Rarely/Never", "Poisson"))`. Both tests use the
+  same respondents, the same standardization population and the same null
+  hypothesis (equal differences at the three support levels). The evidence
+  for additive modification by support is therefore model-sensitive:
+  stronger under the logistic model and weaker under the Poisson model,
+  with the same direction.
+
+  The two exposures therefore combine less than multiplicatively but, in
+  the point estimates, at least additively. Adults who were both lonely and
+  unsupported had the highest standardized prevalence: about 51--60%,
+  depending on the support level and the model (Figure \ref{fig:joint}).
+* **Age.** The APRs showed no trend
+  (`r sprintf("%.2f", em(r$em_tab, "age", "18-39")$ratio)`,
+  `r sprintf("%.2f", em(r$em_tab, "age", "40-64")$ratio)` and
+  `r sprintf("%.2f", em(r$em_tab, "age", "65+")$ratio)`). The absolute
+  excess fell clearly with age:
+  - logistic: from `r sprintf("%.1f", em(r$em_tab_logit, "age", "18-39")$diff_pp)`
+    points at 18--39 to `r sprintf("%.1f", em(r$em_tab_logit, "age", "65+")$diff_pp)`
+    at 65 and over;
+  - Poisson: from `r sprintf("%.1f", em(r$em_tab, "age", "18-39")$diff_pp)`
+    to `r sprintf("%.1f", em(r$em_tab, "age", "65+")$diff_pp)`;
+  - both `r pv(tst(r$add_tests, 3))`; the two models agree on the
+    direction and the evidence.
+
+  This happens because FMD among the most lonely falls more steeply with
+  age than among the least lonely.
+
+```{r emtests}
+et <- tibble(Modifier = c("Income", "Emotional support", "Age"),
+             `Poisson (APR)` = sprintf("%.1f (%d), %s", r$em_wald$stat, as.integer(r$em_wald$df), pvt(r$em_wald$p)),
+             `Logistic (OR)` = sprintf("%.1f (%d), %s", r$em_wald_logit$stat, as.integer(r$em_wald_logit$df), pvt(r$em_wald_logit$p)),
+             `Additive, Poisson` = sprintf("%.1f (%d), %s", r$add_tests$stat, as.integer(r$add_tests$df), pvt(r$add_tests$p)),
+             `Additive, logistic` = sprintf("%.1f (%d), %s", r$add_tests_logit$stat, as.integer(r$add_tests_logit$df), pvt(r$add_tests_logit$p)))
+kable(et, format = "latex", booktabs = TRUE, label = "emtests",
+      caption = "Tests of effect modification: Wald chi-square (df), p. Multiplicative: all loneliness x modifier terms equal 0. Additive: equal differences (most vs least lonely) across groups; income test over the four reported groups.")
+```
+
+```{r em-tab}
+emt <- r$em_tab %>% transmute(Modifier = modifier, Group = group,
+                              `FMD \\% least / most lonely (logistic)` =
+                                sprintf("%.1f / %.1f", r$em_tab_logit$pm_low, r$em_tab_logit$pm_high),
+                              `APR` = cit(ratio, ratio_lo, ratio_hi),
+                              `Difference, pp (Poisson)` = cit(diff_pp, diff_lo, diff_hi, 1)) %>%
+  mutate(`Difference, pp (logistic)` = cit(r$em_tab_logit$diff_pp, r$em_tab_logit$diff_lo, r$em_tab_logit$diff_hi, 1),
+         Group = gsub("\\$", "\\\\$", Group))
+kable(emt, format = "latex", booktabs = TRUE, escape = FALSE, label = "em",
+      caption = "Most vs least lonely within each group: standardized prevalences (logistic), APR (Poisson) and percentage-point difference (95\\% CI) from both working models.") %>%
+  small()
+```
+
+```{r em-fig, fig.height = 6.4, fig.cap = "\\label{fig:em}Effect modification on the two scales. Top: APR, most vs least lonely, within each group (log scale). Bottom: difference in standardized prevalence (percentage points) from the Poisson and logistic models."}
+d1 <- r$em_tab %>% transmute(modifier, group, scale = "Ratio (APR)", model = "Poisson",
+                             est = ratio, lo = ratio_lo, hi = ratio_hi)
+d2 <- bind_rows(r$em_tab %>% mutate(model = "Poisson"), r$em_tab_logit %>% mutate(model = "logistic")) %>%
+  transmute(modifier, group, scale = "Difference (pp)", model, est = diff_pp, lo = diff_lo, hi = diff_hi)
+dd <- bind_rows(d1, d2) %>%
+  mutate(group = factor(group, unique(r$em_tab$group)),
+         scale = factor(scale, c("Ratio (APR)", "Difference (pp)")))
+p1 <- ggplot(filter(dd, scale == "Ratio (APR)"), aes(group, est)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), colour = "#2C7BB6", size = 0.3) +
+  scale_y_log10() + facet_grid(. ~ modifier, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = "APR (log scale)") + theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1), panel.grid.minor = element_blank())
+p2 <- ggplot(filter(dd, scale == "Difference (pp)"), aes(group, est, colour = model)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.5), size = 0.3) +
+  facet_grid(. ~ modifier, scales = "free_x", space = "free_x") +
+  scale_colour_manual(values = c(Poisson = "#2C7BB6", logistic = "#D7191C")) +
+  labs(x = NULL, y = "Difference, pp", colour = NULL) + theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1), panel.grid.minor = element_blank(),
+        legend.position = "top")
+gridExtra_ok <- requireNamespace("gridExtra", quietly = TRUE)
+if (gridExtra_ok) gridExtra::grid.arrange(p1, p2, ncol = 1) else { print(p1); print(p2) }
+```
+
+```{r joint-fig, fig.height = 2.8, out.width = "75%", fig.cap = "\\label{fig:joint}Standardized prevalence of FMD (\\%) for each combination of loneliness and emotional support, from M1 with the loneliness x support interaction (logistic; Poisson values in parentheses)."}
+jt <- r$joint %>% pivot_wider(names_from = model, values_from = pm) %>%
+  mutate(lonely = factor(lonely, c("Rarely/Never", "Sometimes", "Always/Usually")),
+         support = factor(support, c("Always/Usually", "Sometimes", "Rarely/Never")),
+         lab = sprintf("%.0f\n(%.0f)", logistic, Poisson))
+ggplot(jt, aes(support, lonely, fill = logistic)) + geom_tile(colour = "white") +
+  geom_text(aes(label = lab), size = 3) +
+  scale_fill_gradient(low = "#F7F7F7", high = "#D73027", name = "FMD %") +
+  labs(x = "Emotional support", y = "Loneliness") + theme_minimal(base_size = 10) +
+  theme(panel.grid = element_blank())
+```
+
+## Sensitivity analyses and multiple imputation
+
+The main estimates were stable (Table \ref{tab:sens}).
+
+* *Loneliness.* The APR for loneliness always or usually stayed between
+  `r sprintf("%.2f", min(sapply(c("All 19 states", "Without Georgia", "Without Guam, Puerto Rico", "Age as spline", "Main (M1)"), function(a) sens_est(a, "Lonely: Always/Usually")$est)))`
+  and
+  `r sprintf("%.2f", max(sapply(c("All 19 states", "Without Georgia", "Without Guam, Puerto Rico", "Age as spline", "Main (M1)"), function(a) sens_est(a, "Lonely: Always/Usually")$est)))`
+  across the population and age-coding variants. Including the five
+  jurisdictions with a blank questionnaire version
+  (`r big(sens("All 19 states")$n)` respondents) gave
+  `r sprintf("%.2f", sens_est("All 19 states", "Lonely: Always/Usually")$est)`.
+* *Binary exposures.* The CDC 2022 coding gave APRs of
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Lonely: Lonely")$est)`
+  for loneliness and
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Support: Low")$est)`
+  for low support (2022: 3.05 and 2.6).
+* *Living alone.* It was not associated with FMD after adjustment (APR
+  `r sens("M1 + living alone, without PA cell")$added`) and did not change
+  the exposure estimates.
+* *Sexual orientation.* In Hawaii and Wisconsin, identifying as lesbian,
+  gay, bisexual or "something else" was associated with FMD (APR
+  `r sens("M1 + sexual orientation, HI + WI")$added`). Adding it changed the
+  loneliness APR only from
+  `r sprintf("%.2f", sens_est("M1, HI + WI", "Lonely: Always/Usually")$est)` to
+  `r sprintf("%.2f", sens_est("M1 + sexual orientation, HI + WI", "Lonely: Always/Usually")$est)`.
+* *Multiple imputation.* MI used all `r big(steps[3])` respondents with an
+  observed outcome and imputed the
+  `r big(r$mi_missing[["income"]])` missing incomes. The loneliness APR was
+  `r sprintf("%.2f", mi("M1, MI", "Lonely: Always/Usually")$est)` under
+  multiple imputation and `r sprintf("%.2f", a_lon$est)` with complete
+  cases, so the main result is close under both missing-data approaches
+  (Appendix Table \ref{tab:mi}).
+
+```{r sens}
+st <- r$sens_wide %>% mutate(n = big(n))
+kable(st, format = "latex", booktabs = TRUE, label = "sens",
+      col.names = c("Analysis", "n", "Lonely always/usually*", "Support rarely/never*", "Added variable"),
+      caption = "Sensitivity analyses: APR (95\\% CI), Poisson with M1 covariates. *Binary coding: lonely at least sometimes; support sometimes or less. Added variable: living alone vs not; LGB/other vs straight.") %>%
+  small()
+```
+
+## Model dependence of the absolute-scale results {#model-dependence}
+
+The Poisson working model has two known weaknesses. It can predict
+prevalences above 1, and it constrains every covariate to act
+multiplicatively at all risk levels.
+
+* *Predictions above 1.* At the observed covariates,
+  `r big(r$n_gt1)` respondents (`r sprintf("%.1f%%", 100 * r$fitted_gt1[["M1"]])`)
+  had a fitted value above 1 (maximum `r sprintf("%.2f", r$max_fitted)`). In
+  the scenario in which everyone is always or usually lonely,
+  `r big(gt1[["n pred > 1"]][3])` did.
+* *Truncation cannot explain the gap.* Truncating those predictions at 1
+  lowered the Poisson standardized prevalence from
+  `r pct1(gt1[["Poisson margin %"]][3])` to
+  `r pct1(gt1[["Poisson, truncated at 1 %"]][3])`, which moves it further
+  from the logistic value of `r pct1(lgm[3])`. The out-of-range predictions
+  therefore do not account for the difference between the two models.
+* *Where the gap lies.* Dividing the sample into tenths of logistic
+  predicted risk in this scenario, the Poisson model predicted lower
+  prevalences than the logistic model in tenths 1--9 and a higher one only
+  in the top tenth, which contains all predictions above 1. Tenths 6--9
+  contribute `r sprintf("%.0f%%", sum(r$gap_tab[["share of gap %"]][6:9]))`
+  of the gap and the top tenth offsets
+  `r sprintf("%.0f%%", -r$gap_tab[["share of gap %"]][10])` (Appendix
+  Table \ref{tab:gap}).
+* *Calibration.* In the main-model sample, comparing observed and mean
+  predicted prevalence by tenth of each model's predicted risk, the
+  logistic model was better calibrated. Its mean absolute difference was
+  `r sprintf("%.2f", r$cal_sum[[2]][r$cal_sum$model == "logistic"])`
+  percentage points, against
+  `r sprintf("%.2f", r$cal_sum[[2]][r$cal_sum$model == "Poisson"])` for the
+  Poisson model (Appendix Figure \ref{fig:calib}).
+
+This calibration check is limited to the analysis sample and to grouping
+by tenths, and the standardized prevalences extrapolate to scenarios in
+which everyone has the same loneliness level. It supports, but does not
+prove, the choice below. We therefore report:
+
+* the ratio results from the pre-specified Poisson model, whose estimates
+  of the APR do not depend on the fitted values being probabilities;
+* the absolute-scale results from the logistic model, with the Poisson
+  values alongside.
+
+The conclusions about effect modification have the same direction with
+either model. The support difference reaches conventional significance
+only with the logistic model.
+
+# Discussion
+
+## Principal findings
+
+In `r r$n_states14` U.S. jurisdictions in 2025, frequent loneliness was
+strongly associated with frequent mental distress. The association held
+after adjustment for socio-demographic factors and for emotional support,
+with an APR of about 4 and an excess prevalence of about 30 percentage
+points. Lack of emotional support had an independent association of about
+twofold. Both gradients were monotone over three levels. About
+`r sprintf("%.0f%%", shared)` of the loneliness association, measured on the
+log scale on the same respondents, was shared with depression diagnosis,
+physical health, sleep and exercise.
+
+## Comparison with earlier work
+
+Our binary-coded estimates can be compared with the CDC report on the 2022
+BRFSS.
+
+* *Loneliness.* Our APR of
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Lonely: Lonely")$est)`
+  is close to their 3.05 for social isolation, despite the change in wording
+  from "socially isolated" to "lonely".
+* *Support.* Our APR of
+  `r sprintf("%.2f", sens_est("MMWR binary exposures", "Support: Low")$est)`
+  is lower than their 2.6. Several differences may contribute: our model
+  adjusts each exposure for the other, and loneliness and poor support are
+  correlated; the jurisdictions differ; the covariate sets differ. We did
+  not attempt to separate these.
+
+The three-level coding shows that the binary coding hides much of the
+gradient: "sometimes" and "always/usually" lonely differ considerably
+(APR `r sprintf("%.1f", a_som$est)` vs `r sprintf("%.1f", a_lon$est)`).
+
+## Effect modification depends on the scale
+
+The exploratory analysis suggested, on the odds-ratio scale, that
+loneliness "mattered more" at higher income. The adjusted analysis shows
+that this is true only in relative terms. On the absolute scale the
+evidence of a difference by income is limited (the logistic point estimate
+is largest in the highest income group), and the ratio rises mainly because
+the baseline prevalence falls with income. The same mechanism
+reverses the apparent conclusion for emotional support:
+
+* *Ratio scale.* The ratio is largest for the well-supported.
+* *Absolute scale.* The excess prevalence is largest for the poorly
+  supported, who also have the highest prevalence overall.
+
+From a public-health perspective, the absolute scale indicates where
+loneliness is accompanied by the most additional cases. By that measure,
+the excess is clearly largest among younger adults (in both models),
+larger among those without adequate support (clearly in the logistic model,
+less clearly in the Poisson model), and not clearly different by income.
+
+These results illustrate why reporting both scales is recommended (Knol and
+VanderWeele, 2012). A single interaction p-value from a logistic or Poisson
+model answers a question about ratios that readers rarely intend to ask.
+
+## Strengths
+
+* *Data.* A recent, large, population-based sample with a new loneliness
+  item.
+* *Population.* An analysis population chosen so that module missingness
+  does not depend on questionnaire version.
+* *Measures.* Graded exposures, prevalence ratios rather than odds ratios
+  for a common outcome, and standardized prevalences on the absolute scale.
+* *Effect modification.* Assessed on both scales and with two working
+  models.
+* *Robustness.* Sensitivity analyses covering the population, coding,
+  confounders and missing data.
+* *Software.* The design-based estimator was validated against the `survey`
+  package. It agreed to machine precision for coefficients and to
+  $10^{-5}$ or better for all covariance elements, standardized prevalences
+  and their standard errors. The linearisation was checked with a
+  replication method.
+
+## Limitations
+
+* *Cross-sectional design.* The direction of the association cannot be
+  established. Distress can make people feel lonely and withdraw from
+  support, and the mediator analysis cannot separate mediation from shared
+  causes or reverse causation.
+* *Self-report and single items.* Loneliness, support and mental health are
+  each measured by one self-reported item. FMD is a symptom-days measure,
+  not a clinical diagnosis.
+* *Population.* The results describe `r r$n_states14` jurisdictions,
+  including two territories, not the United States. The module is optional
+  and states choose whether to field it.
+* *Non-response.* Respondents whose interview ended before the module are
+  excluded. The survey weights are not adjusted for module non-response.
+* *Missing data.* Multiple imputation assumed data missing at random given
+  the imputation model; this cannot be tested.
+* *Residual confounding.* Sexual orientation was available in only two
+  jurisdictions and gender identity not at all. Household composition was
+  unreliable in one state. Other unmeasured factors (for example
+  personality, chronic conditions other than those included, or recent life
+  events) may confound the association.
+* *Model dependence.* The absolute-scale estimates for the highest-risk
+  group depend on the working model by about 5 percentage points. We report
+  both models.
+* *Multiplicity.* Three modifiers were tested on two scales without
+  adjustment for multiple testing. The support result on the additive scale
+  (p = 0.021 logistic, 0.068 Poisson) should be regarded as suggestive.
+
+# Conclusions
+
+Frequent loneliness identifies a large group of adults, about one in
+thirteen, among whom frequent mental distress is roughly four times as
+common as among those who are rarely lonely. Lack of emotional support adds
+an independent, roughly twofold association. On the absolute scale, the
+excess prevalence associated with loneliness is larger in younger adults,
+probably larger without emotional support (the evidence depends on the
+working model), and not clearly different by income.
+Surveillance reports on loneliness and mental health should present
+prevalence ratios and standardized prevalence differences rather than odds
+ratios alone. Longitudinal data are needed to establish whether reducing
+loneliness reduces distress.
+
+# References {-}
+
+* Binder DA (1983). On the variances of asymptotically normal estimators from
+  complex surveys. *International Statistical Review* 51:279--292.
+* Centers for Disease Control and Prevention (2024). Loneliness, lack of
+  social and emotional support, and mental health issues --- United
+  States, 2022. *MMWR Morbidity and Mortality Weekly Report*
+  73(24):539--545.
+* Graubard BI, Korn EL (1999). Predictive margins with survey data.
+  *Biometrics* 55:652--659.
+* Greenland S, Robins JM, Pearl J (1999). Confounding and collapsibility in
+  causal inference. *Statistical Science* 14:29--46.
+* Holt-Lunstad J, Smith TB, Baker M, Harris T, Stephenson D (2015).
+  Loneliness and social isolation as risk factors for mortality: a
+  meta-analytic review. *Perspectives on Psychological Science* 10:227--237.
+* Knol MJ, VanderWeele TJ (2012). Recommendations for presenting analyses of
+  effect modification and interaction. *International Journal of
+  Epidemiology* 41:514--520.
+* Kott PS (2001). The delete-a-group jackknife. *Journal of Official
+  Statistics* 17:521--526.
+* Lumley T (2004). Analysis of complex survey samples. *Journal of
+  Statistical Software* 9(8):1--19.
+* Office of the Surgeon General (2023). *Our Epidemic of Loneliness and
+  Isolation: The U.S. Surgeon General's Advisory on the Healing Effects of
+  Social Connection and Community.* U.S. Department of Health and Human
+  Services.
+* Rubin DB (1987). *Multiple Imputation for Nonresponse in Surveys.* Wiley.
+* van Buuren S, Groothuis-Oudshoorn K (2011). mice: Multivariate imputation
+  by chained equations in R. *Journal of Statistical Software* 45(3):1--67.
+* Zou G (2004). A modified Poisson regression approach to prospective
+  studies with binary data. *American Journal of Epidemiology* 159:702--706.
+
+\newpage
+\appendix
+
+# Appendix A: Validation of the design-based estimator {-}
+
+The estimator implements the method of `survey::svyglm()`.
+
+* *Coefficients.* Weighted estimating equations on the analysis domain.
+* *Influence values.* Each respondent's influence value is
+  $A^{-1} w_i x_i (y_i - \hat\mu_i)$, and 0 outside the domain.
+* *Variance.* PSU totals of the influence values are centred within strata
+  and multiplied by $n_h/(n_h-1)$. Single-PSU strata are centred at the
+  grand mean, like `survey.lonely.psu = "adjust"`.
+* *Standardized prevalences.* Their influence values add, to the deviation
+  of each person's prediction from the margin, the coefficient influence
+  multiplied by the gradient of the margin.
+
+Table \ref{tab:val1} compares coefficients and the full covariance matrices
+with `svyglm()` on the full design. Table \ref{tab:val2} compares every
+standardized prevalence, difference and log ratio, and their standard
+errors, with an independent computation. That computation uses `svyglm()`
+influence functions, a numerical gradient and the `survey` package's
+`svyrecvar()`. Earlier checks on three small jurisdictions gave relative
+standard-error differences of at most
+`r sprintf("%.1e", max(r$check_small$max_rel_diff_se))`.
+
+On the full design, M1 took `r sprintf("%.1f", r$t_svy)` s with `svydesign()`
+plus `svyglm()` and `r sprintf("%.1f", r$t_fast)` s with our function. The
+second figure excludes building the design object, which is done once.
+
+```{r val1}
+vc <- r$val_coef
+names(vc) <- c("Model", "p", "Max |coef diff|", "Max |cov diff|/(SE_j SE_k)", "Max rel. SE diff")
+kable(vc %>% mutate(across(3:5, ~ sprintf("%.1e", .x))), format = "latex", booktabs = TRUE, label = "val1",
+      caption = "Coefficients and covariance matrices: our estimator vs svyglm (full design, n = 61,056).")
+```
+
+```{r val2}
+vm <- r$val_marg_sum
+names(vm) <- c("Model", "Contrasts", "Max |margin diff|, pp", "Max |difference diff|, pp",
+               "Max rel. SE diff (difference)", "Max rel. SE diff (log ratio)")
+kable(vm %>% mutate(across(3:6, ~ sprintf("%.1e", .x))), format = "latex", booktabs = TRUE, label = "val2",
+      caption = "Standardized prevalences and contrasts: our estimator vs svyglm + svyrecvar.") %>%
+  small()
+```
+
+**Linearisation vs jackknife.** Linearisation is a large-sample
+approximation. A delete-a-group jackknife with `r r$G` groups was used as a
+check:
+
+* PSUs were put in random order within strata and dealt systematically into
+  groups;
+* each replicate drops one group and reweights the rest;
+* every model and margin is recomputed.
+
+For the `r nrow(r$jk_tab)` statistics checked, the ratio of jackknife to
+linearised standard error was
+`r sprintf("%.2f--%.2f", min(r$jk_tab$ratio), max(r$jk_tab$ratio))`
+(Table \ref{tab:jk}).
+An earlier bootstrap attempt failed because of an aliased jurisdiction
+indicator in its own design matrix; it was abandoned in favour of the
+jackknife.
+
+```{r jk}
+jk <- r$jk_tab %>% mutate(statistic = sub(", coefficient", " (log)", statistic)) %>%
+  transmute(Statistic = statistic, Estimate = sprintf("%.3f", estimate),
+            `SE linearised` = sprintf("%.4f", se_linearised), `SE jackknife` = sprintf("%.4f", se_jackknife),
+            Ratio = sprintf("%.2f", ratio))
+kable(jk, format = "latex", booktabs = TRUE, label = "jk",
+      caption = "Standard errors: linearisation vs delete-a-group jackknife (100 groups).") %>%
+  small()
+```
+
+# Appendix B: Additional results {-}
+
+```{r cov}
+pref <- c(age_group = "Age ", sex = "Sex: ", race = "Race: ", education = "Education: ",
+          income = "Income ", employment = "Employment: ", marital = "Marital: ")
+lab_term <- function(t) {
+  k <- names(pref)[sapply(names(pref), function(p) startsWith(t, p))][1]
+  paste0(pref[k], substring(t, nchar(k) + 1))
+}
+cv <- r$apr_cov %>% transmute(Term = sapply(term, lab_term), `APR (95\\% CI)` = cit(est, lo, hi)) %>%
+  mutate(Term = gsub("\\$", "\\\\$", Term), Term = gsub(">=", "$\\\\geq$", Term),
+         Term = gsub("<", "$<$", Term))
+kable(cv, format = "latex", booktabs = TRUE, longtable = TRUE, escape = FALSE, label = "cov",
+      caption = "M1: adjusted prevalence ratios of the covariates (references: age 18--29, male, White non-Hispanic, less than high school, income $<$\\$10k, employed, married). Jurisdiction terms not shown.")
+```
+
+```{r mi}
+mt <- r$mi_cmp %>% transmute(term, model, ci) %>% pivot_wider(names_from = model, values_from = ci)
+kable(mt, format = "latex", booktabs = TRUE, label = "mi",
+      caption = sprintf("APR (95\\%% CI): complete cases vs multiple imputation (m = %d). MI sample: all %s domain respondents with observed FMD.", r$M_IMP, big(steps[3]))) %>%
+  small()
+```
+
+```{r calib-fig, fig.height = 3, out.width = "65%", fig.cap = "\\label{fig:calib}Calibration of M1: observed weighted FMD vs mean fitted value by tenth of fitted risk."}
+ggplot(r$cal_tab, aes(predicted, observed, colour = model)) +
+  geom_abline(linetype = 2, colour = "grey60") + geom_point() + geom_line() +
+  scale_colour_manual(values = c(Poisson = "#2C7BB6", logistic = "#D7191C")) +
+  labs(x = "Mean fitted FMD, %", y = "Observed FMD, %", colour = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+```{r gap}
+gp <- r$gap_tab %>% transmute(Tenth = tenth, `Logistic mean \\%` = sprintf("%.1f", `logistic mean %`),
+                              `Poisson mean \\%` = sprintf("%.1f", `Poisson mean %`),
+                              `Poisson $>$ 1, n` = big(`Poisson > 1, n`),
+                              `Share of gap \\%` = sprintf("%.1f", `share of gap %`))
+kable(gp, format = "latex", booktabs = TRUE, escape = FALSE, label = "gap",
+      caption = "Scenario in which everyone is always or usually lonely: weighted mean predicted prevalence by tenth of logistic predicted risk, main-model sample. Share of gap: contribution of each tenth to the difference between the logistic and Poisson standardized prevalences.")
+```
