@@ -64,6 +64,10 @@ ctl    <- function(lv) row_of(r$contr_logit, level == lv)
 mgl    <- function(ex, lv) row_of(r$margins_logit, exposure == ex, level == lv)
 ctl2   <- function(ex, lv) row_of(r$contr_logit_tab, exposure == ex, level == lv)
 ddx    <- function(k, gr, mod) row_of(r$dd_tab, modifier == k, group == gr, model == mod)
+evt    <- function(m, t) row_of(r$evalue_tab, model == m, term == t)
+sct    <- function(k, m) row_of(r$screen_tab, marker == k, measure == m)
+auct   <- function(m) row_of(r$auc_tab, model == m)
+paft   <- function(k, m = "logistic") row_of(r$paf_tab, scenario == k, model == m)
 ddt    <- function(x) sprintf("%.1f points (95%% CI %.1f to %.1f)", x$dd, x$dd_lo, x$dd_hi)
 gt1    <- r$gt1_tab
 lgm    <- gt1[["logistic margin %"]]           # logistic margins, 3 loneliness scenarios
@@ -132,6 +136,15 @@ collected responses (`r big(steps[4])` respondents in the main model).
   of this evidence depended on the working model.
 * *Effect modification by age.* The absolute excess fell with age.
 * *Robustness.* Estimates were stable across all sensitivity analyses.
+  An unmeasured confounder would need risk ratios of about
+  `r sprintf("%.1f", evt("M1 adjusted", "Lonely: Always/Usually")$e_point)`
+  with both loneliness and FMD to explain the loneliness association away
+  (E-value).
+* *Screening and discrimination.* Frequent loneliness identified only
+  `r sprintf("%.0f%%", sct("Lonely always/usually", "sensitivity")$est)` of
+  adults with FMD. Adding the two items to the covariates raised the
+  weighted AUC from `r sprintf("%.2f", auct("Covariates only")$auc)` to
+  `r sprintf("%.2f", auct("M1 (covariates + exposures)")$auc)`.
 
 **Conclusions.** Frequent loneliness marks a group with roughly four times
 the prevalence of frequent mental distress, about 30 extra percentage points.
@@ -367,6 +380,24 @@ with an observed outcome.
 * *Imputation models.* They included the outcome, both exposures, age, sex,
   jurisdiction and the log survey weight.
 * *Pooling.* Rubin's rules (Rubin, 1987).
+
+**Beyond association.** Four further analyses quantify how far the
+results can be taken; none of them establishes causation.
+
+* *Unmeasured confounding.* E-values (VanderWeele and Ding, 2017) for the
+  APRs: the minimum risk ratio that an unmeasured confounder would need
+  with both exposure and outcome, beyond the measured covariates, to explain
+  the association away, $RR + \sqrt{RR(RR-1)}$.
+* *Screening accuracy.* Each item was treated as a test for current FMD:
+  weighted sensitivity, specificity and predictive values with linearised
+  CIs.
+* *Discrimination.* Weighted AUCs of logistic models with and without the
+  two items, in-sample with delete-a-group jackknife CIs and with 10-fold
+  cross-validation.
+* *Population attributable fractions.* $1 - P_0/P$, where $P$ is the
+  observed prevalence and $P_0$ the standardized prevalence (logistic M1)
+  if everyone had the reference level of the exposure. Variances use the
+  influence values on the $\log(1-\text{PAF})$ scale.
 
 **Computation and validation.** The design-based regression, predictive
 margins and contrasts were implemented in R for this project. Linearised
@@ -827,6 +858,71 @@ The conclusions about effect modification have the same direction with
 either model. The support difference reaches conventional significance
 only with the logistic model.
 
+## Beyond association: confounding, screening, discrimination and burden {#beyond}
+
+```{r beyond-tab}
+bt <- bind_rows(
+  r$evalue_tab %>% filter(model == "M1 adjusted") %>%
+    transmute(Analysis = "E-value", Quantity = sub(":", ",", term),
+              Value = sprintf("%.2f (CI limit %.2f)", e_point, e_ci)),
+  r$screen_tab %>% filter(marker %in% c("Lonely always/usually", "Lonely at least sometimes"),
+                          measure != "positive") %>%
+    transmute(Analysis = "Screening", Quantity = paste0(marker, ": ", measure),
+              Value = sprintf("%.1f\\%% (%.1f--%.1f)", est, lo, hi)),
+  r$auc_tab %>% transmute(Analysis = "AUC", Quantity = model,
+                          Value = sprintf("%.3f (%.3f--%.3f); CV %.3f", auc, lo, hi, auc_cv)),
+  r$paf_tab %>% filter(model == "logistic") %>%
+    transmute(Analysis = "PAF (logistic M1)", Quantity = scenario,
+              Value = sprintf("%.1f\\%% (%.1f--%.1f)", paf, lo, hi)))
+kable(bt, format = "latex", booktabs = TRUE, escape = FALSE, label = "beyond", linesep = "",
+      caption = "E-values for the M1 APRs, screening accuracy of the loneliness item for current FMD (weighted, 95\\% CI), weighted AUCs (jackknife 95\\% CI; CV: 10-fold cross-validated) and population attributable fractions.") %>%
+  small()
+```
+
+Table \ref{tab:beyond} summarises four analyses that go beyond the
+association itself.
+
+* *Unmeasured confounding.* For loneliness always or usually the E-value
+  was `r sprintf("%.1f", evt("M1 adjusted", "Lonely: Always/Usually")$e_point)`
+  (`r sprintf("%.1f", evt("M1 adjusted", "Lonely: Always/Usually")$e_ci)`
+  for the lower confidence limit). No measured covariate had an APR with FMD
+  further from 1 than a factor of about 2.2. For support rarely or never the
+  E-value was
+  `r sprintf("%.1f", evt("M1 adjusted", "Support: Rarely/Never")$e_point)`,
+  so that association is more open to confounding. E-values do not address
+  reverse causation.
+* *Screening.* Reporting loneliness always or usually was specific
+  (`r sprintf("%.0f%%", sct("Lonely always/usually", "specificity")$est)`)
+  but insensitive
+  (`r sprintf("%.0f%%", sct("Lonely always/usually", "sensitivity")$est)`):
+  `r sprintf("%.0f%%", sct("Lonely always/usually", "PPV")$est)` of those
+  reporting it had FMD, but most adults with FMD did not report it.
+  Loneliness at least sometimes captured
+  `r sprintf("%.0f%%", sct("Lonely at least sometimes", "sensitivity")$est)`
+  of adults with FMD, at a PPV of
+  `r sprintf("%.0f%%", sct("Lonely at least sometimes", "PPV")$est)`.
+* *Discrimination.* Loneliness and support alone gave an AUC of
+  `r sprintf("%.2f", auct("Exposures only")$auc)`, more than the
+  demographic and socioeconomic covariates alone
+  (`r sprintf("%.2f", auct("Covariates only")$auc)`). Added to the
+  covariates they raised it by
+  `r sprintf("%.3f", auct("M1 - covariates only")$auc)`
+  (`r sprintf("%.3f--%.3f", auct("M1 - covariates only")$lo, auct("M1 - covariates only")$hi)`),
+  and by `r sprintf("%.3f", auct("M2: with - without exposures")$auc)` when
+  the possible mediators were already included. Cross-validated AUCs were
+  within 0.01 of the in-sample values.
+* *Burden.* In the logistic M1, the standardized prevalence of FMD if
+  everyone were rarely or never lonely was
+  `r pct1(paft("Everyone rarely/never lonely")$P0)`, against
+  `r pct1(paft("Everyone rarely/never lonely")$P)` observed: a PAF of
+  `r sprintf("%.0f%%", paft("Everyone rarely/never lonely")$paf)`
+  (`r sprintf("%.0f--%.0f%%", paft("Everyone rarely/never lonely")$lo, paft("Everyone rarely/never lonely")$hi)`).
+  For poor support it was
+  `r sprintf("%.0f%%", paft("Everyone always/usually supported")$paf)`, and
+  for both together `r sprintf("%.0f%%", paft("Both")$paf)`. These are
+  fractions of FMD *statistically associated* with the exposures, not
+  fractions that intervention would prevent (Rockhill et al., 1998).
+
 # Discussion
 
 ## Principal findings
@@ -885,6 +981,32 @@ These results illustrate why reporting both scales is recommended (Knol and
 VanderWeele, 2012). A single interaction p-value from a logistic or Poisson
 model answers a question about ratios that readers rarely intend to ask.
 
+## Causation, screening and prediction
+
+The association is unlikely to be explained by an unmeasured confounder
+alone: one would need risk ratios of about
+`r sprintf("%.0f", evt("M1 adjusted", "Lonely: Always/Usually")$e_point)`
+with both loneliness and FMD, far beyond any measured covariate. The E-value
+does not, however, address the main alternative explanation in
+cross-sectional data, namely that distress causes loneliness. A plausible
+candidate confounder, current mental illness, is itself strongly related to
+both variables. The data therefore support loneliness as a strong
+**marker** of distress, not as a demonstrated **cause**, and the
+population attributable fraction of about
+`r sprintf("%.0f%%", paft("Everyone rarely/never lonely")$paf)` should be
+read as an indication of scale, not as the share that reducing loneliness
+would prevent.
+
+As a screening question, "always or usually lonely" flags a group in which
+more than half have FMD, but it misses about three-quarters of adults with
+FMD. A broader threshold catches more cases at the cost of many more
+positives. Within this survey, the two items carry more information about
+current FMD than demographic and socioeconomic characteristics combined,
+and they add discrimination even beyond depression diagnosis, physical
+health, sleep and exercise. These results describe agreement between
+self-reports in the same interview; they do not show that the items predict
+future distress, and they have not been validated in other data.
+
 ## Strengths
 
 * *Data.* A recent, large, population-based sample with a new loneliness
@@ -906,7 +1028,7 @@ model answers a question about ratios that readers rarely intend to ask.
 ## Limitations
 
 * *Cross-sectional design.* The direction of the association cannot be
-  established. Distress can make people feel lonely and withdraw from
+  established. E-values address unmeasured confounding only. Distress can make people feel lonely and withdraw from
   support, and the mediator analysis cannot separate mediation from shared
   causes or reverse causation.
 * *Self-report and single items.* Loneliness, support and mental health are
@@ -971,9 +1093,14 @@ loneliness reduces distress.
   Isolation: The U.S. Surgeon General's Advisory on the Healing Effects of
   Social Connection and Community.* U.S. Department of Health and Human
   Services.
+* Rockhill B, Newman B, Weinberg C (1998). Use and misuse of population
+  attributable fractions. *American Journal of Public Health* 88:15--19.
 * Rubin DB (1987). *Multiple Imputation for Nonresponse in Surveys.* Wiley.
 * van Buuren S, Groothuis-Oudshoorn K (2011). mice: Multivariate imputation
   by chained equations in R. *Journal of Statistical Software* 45(3):1--67.
+* VanderWeele TJ, Ding P (2017). Sensitivity analysis in observational
+  research: introducing the E-value. *Annals of Internal Medicine*
+  167:268--274.
 * Zou G (2004). A modified Poisson regression approach to prospective
   studies with binary data. *American Journal of Epidemiology* 159:702--706.
 

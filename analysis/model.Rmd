@@ -1692,6 +1692,323 @@ broke off the interview before the module are outside the domain altogether
 and are not addressed by MI (EDA Section 3). The traces show no trend
 across iterations, so 10 iterations per chain appear sufficient.
 
+# Causal Robustness, Screening Value and Prediction
+
+The analyses so far describe associations. This section asks four further
+questions, each with its own limits:
+
+1. **Confounding.** How strong would an unmeasured confounder have to be to
+   explain the main APRs away? (E-values.)
+2. **Screening.** If the single loneliness or support item were used to
+   flag adults with FMD, how accurate would it be? (Sensitivity,
+   specificity, predictive values.)
+3. **Prediction.** How much do the two items add to a model's ability to
+   tell apart adults with and without FMD? (Weighted AUC.)
+4. **Population burden.** What fraction of FMD prevalence is statistically
+   associated with loneliness and poor support? (Standardized population
+   attributable fractions.)
+
+None of these turns the cross-sectional association into a causal effect.
+Each subsection says what the number can and cannot support.
+
+## E-values for unmeasured confounding
+
+The E-value (VanderWeele and Ding, 2017) is the minimum strength of
+association, on the risk-ratio scale, that an unmeasured confounder would
+need to have with *both* the exposure and the outcome, conditional on the
+measured covariates, to fully explain away an observed risk ratio. For
+$RR > 1$ it is $RR + \sqrt{RR(RR - 1)}$. Applied to the lower confidence
+limit, it gives the confounder strength needed to move the CI to include 1.
+
+```{r evalue}
+evalue <- function(rr) ifelse(rr <= 1, 1, rr + sqrt(rr * (rr - 1)))
+ev_rows <- bind_rows(
+  apr_tab %>% filter(model %in% c("M1 adjusted", "M2 + possible mediators")),
+  sens %>% filter(analysis == "MMWR binary exposures", grepl("^Lonely|^Support", term)) %>%
+    transmute(term, est, lo, hi, model = "M1, CDC binary coding"))
+evalue_tab <- ev_rows %>%
+  transmute(model, term, est, lo, hi, e_point = evalue(est), e_ci = evalue(lo))
+kable(evalue_tab %>% transmute(model, term, `APR (95% CI)` = fmt_ci(est, lo, hi),
+                               `E-value, estimate` = round(e_point, 2),
+                               `E-value, CI limit` = round(e_ci, 2)),
+      caption = "E-values for the adjusted prevalence ratios (Poisson)")
+ev <- function(m, t) evalue_tab %>% filter(model == m, term == t)
+```
+
+**Interpretation.** For loneliness always or usually in M1 (APR
+`r sprintf("%.2f", ev("M1 adjusted", "Lonely: Always/Usually")$est)`), an
+unmeasured confounder would need risk ratios of at least
+`r sprintf("%.1f", ev("M1 adjusted", "Lonely: Always/Usually")$e_point)`
+with both loneliness and FMD, beyond the measured covariates, to explain
+the point estimate away, and
+`r sprintf("%.1f", ev("M1 adjusted", "Lonely: Always/Usually")$e_ci)`
+to move the lower confidence limit to 1. For comparison, no measured
+covariate in M1 has an APR further from 1 than a factor of about
+`r cov_apr <- exp_tab(p1, "^age_group|^sex|^race|^education|^income|^employment|^marital"); sprintf("%.1f", max(exp(abs(log(cov_apr$est)))))`
+(the largest are age 70+ vs the youngest group, APR
+`r sprintf("%.2f", cov_apr$est[cov_apr$term == "age_group70+"])`, and being
+unable to work, APR
+`r sprintf("%.2f", cov_apr$est[cov_apr$term == "employmentUnable to work"])`).
+These are associations with FMD only, not with loneliness, so they are not
+directly comparable with the E-value, but they show that a confounder of the
+required strength would have to be much stronger than any measured
+covariate. For
+support rarely or never the E-values are
+`r sprintf("%.1f", ev("M1 adjusted", "Support: Rarely/Never")$e_point)` and
+`r sprintf("%.1f", ev("M1 adjusted", "Support: Rarely/Never")$e_ci)`, so
+this association is more vulnerable to unmeasured confounding.
+
+**Limits.** The E-value addresses only unmeasured confounding. It says
+nothing about **reverse causation** (distress leading to loneliness), which
+is the main threat in cross-sectional data, nor about measurement error or
+selection. It also does not say that such a confounder is implausible:
+current mental-health conditions are strongly associated with both
+loneliness and FMD, which is why M2 (with depression diagnosis) gives a
+smaller APR. The E-value for M2 is shown for completeness, but M2 may
+over-adjust for mediators.
+
+## Screening accuracy of the single items
+
+Here each item is treated as a test for current FMD in the main-model
+sample, without any model: "positive" means reporting the given level of
+loneliness or support. All quantities are weighted, with linearised 95%
+CIs (ratio estimators).
+
+```{r screening}
+in_s <- cc_main
+y_s  <- eda$fmd == 1
+markers <- list(
+  "Lonely always/usually"                    = eda$lonely_m == "Always/Usually",
+  "Lonely at least sometimes"                = eda$lonely_m != "Rarely/Never",
+  "Support rarely/never"                     = eda$support_m == "Rarely/Never",
+  "Support sometimes or less"                = eda$support_m != "Always/Usually",
+  "Lonely at least sometimes or support sometimes or less" =
+    eda$lonely_m != "Rarely/Never" | eda$support_m != "Always/Usually")
+# weighted ratio sum(w a b) / sum(w b) within the sample, with its linearised SE
+wratio <- function(a, b) {
+  wd <- ifelse(in_s & b, des$w, 0); W <- sum(wd); a0 <- ifelse(in_s, a, FALSE)
+  est <- sum(wd * a0) / W
+  se  <- sqrt(lin_var(wd * (a0 - est) / W, des))
+  c(est = est, lo = est - 1.96 * se, hi = est + 1.96 * se)
+}
+screen_tab <- bind_rows(lapply(names(markers), function(k) {
+  x <- markers[[k]] %in% TRUE
+  st <- rbind(positive = wratio(x, TRUE), sensitivity = wratio(x, y_s),
+              specificity = wratio(!x, !y_s), PPV = wratio(y_s, x), NPV = wratio(!y_s, !x))
+  tibble(marker = k, measure = rownames(st), est = 100 * st[, "est"],
+         lo = 100 * st[, "lo"], hi = 100 * st[, "hi"])
+}))
+kable(screen_tab %>% transmute(marker, measure, value = fmt_ci(est, lo, hi, 1)) %>%
+        pivot_wider(names_from = measure, values_from = value),
+      col.names = c("Marker (test positive)", "% positive", "Sensitivity %", "Specificity %",
+                    "PPV %", "NPV %"),
+      caption = "Single items as a screen for current FMD (weighted %, 95% CI), main-model sample")
+sc <- function(k, m) screen_tab %>% filter(marker == k, measure == m)
+```
+
+**Interpretation.** Reporting loneliness always or usually is a
+**specific but insensitive** marker. About
+`r sprintf("%.0f%%", sc("Lonely always/usually", "PPV")$est)` of adults who
+report it have FMD (PPV), but they are only
+`r sprintf("%.0f%%", sc("Lonely always/usually", "sensitivity")$est)` of all
+adults with FMD (sensitivity). Widening the marker to "at least sometimes
+lonely" raises sensitivity to
+`r sprintf("%.0f%%", sc("Lonely at least sometimes", "sensitivity")$est)`,
+at a PPV of
+`r sprintf("%.0f%%", sc("Lonely at least sometimes", "PPV")$est)`. Most
+adults with FMD therefore do not report frequent loneliness. These figures
+describe agreement between two self-reports collected in the same
+interview; they are not the accuracy of a clinical screening programme,
+and FMD is itself a symptom-days measure, not a diagnosis.
+
+## Discrimination: what the items add to a model
+
+We compare logistic models by their weighted area under the ROC curve (AUC):
+the probability that a randomly chosen adult with FMD has a higher predicted
+risk than one without, with both drawn with probability proportional to
+their survey weight.
+
+* *Covariates only:* the M1 covariates without the two exposures.
+* *Exposures only:* loneliness and support (3 levels each).
+* *M1:* covariates and exposures.
+* *M2 sample:* the same comparison with the possible mediators added, on
+  the M2 sample.
+
+Three versions are reported. The **in-sample** AUC uses the full-sample
+fit. The **cross-validated** AUC (10 random folds; each respondent is its own
+PSU, so folds of respondents respect the design) checks for optimism. The
+**95% CIs** come from the delete-a-group jackknife groups used in check (d),
+with every model refitted in each replicate.
+
+```{r auc, cache = TRUE, cache.extra = cache_key}
+# Weighted AUC (ties count 1/2)
+wauc <- function(p, y, w) {
+  s <- rowsum(cbind(w * y, w * (1 - y)), p, reorder = TRUE)   # sorted by p
+  below <- cumsum(s[, 2]) - s[, 2]                              # non-case weight strictly below
+  sum(s[, 1] * (below + s[, 2] / 2)) / (sum(s[, 1]) * sum(s[, 2]))
+}
+auc_setup <- function(f, rows) {
+  d <- eda[rows, ]; X <- model.matrix(f, model.frame(f, d)); q <- qr(X)
+  X[, sort(q$pivot[seq_len(q$rank)]), drop = FALSE]
+}
+f_cov  <- as.formula(paste("fmd ~", paste(covars, collapse = " + ")))
+f_exp  <- fmd ~ lonely_m + support_m
+f_med0 <- update(f_cov, paste(". ~ . +", paste(mediators, collapse = " + ")))
+auc_specs <- list(
+  "Covariates only"            = list(f = f_cov,  rows = cc_main),
+  "Exposures only"             = list(f = f_exp,  rows = cc_main),
+  "M1 (covariates + exposures)" = list(f = f_m1,  rows = cc_main),
+  "M2 sample: covariates + mediators"             = list(f = f_med0, rows = cc_med),
+  "M2 sample: covariates + mediators + exposures" = list(f = f_m2,   rows = cc_med))
+Xs <- lapply(auc_specs, function(s) auc_setup(s$f, s$rows))
+ys <- lapply(auc_specs, function(s) eda$fmd[s$rows])
+ws <- lapply(auc_specs, function(s) eda$weight[s$rows])
+fit_auc <- function(X, y, w) {
+  b <- suppressWarnings(glm.fit(X, y, weights = w / mean(w), family = quasibinomial()))$coefficients
+  b[is.na(b)] <- 0
+  wauc(drop(X %*% b), y, w)
+}
+auc_in <- mapply(fit_auc, Xs, ys, ws)
+
+# 10-fold cross-validation (same folds for all models within a sample)
+set.seed(625)
+fold_main <- sample(rep(1:10, length.out = sum(cc_main)))
+fold_of <- function(rows) fold_main[match(which(rows), which(cc_main))]
+auc_cv <- mapply(function(X, y, w, rows) {
+  fo <- fold_of(rows); eta <- numeric(length(y))
+  for (k in 1:10) {
+    tr <- fo != k
+    b <- suppressWarnings(glm.fit(X[tr, ], y[tr], weights = w[tr] / mean(w[tr]),
+                                  family = quasibinomial()))$coefficients
+    b[is.na(b)] <- 0
+    eta[!tr] <- drop(X[!tr, ] %*% b)
+  }
+  wauc(eta, y, w)
+}, Xs, ys, ws, lapply(auc_specs, `[[`, "rows"))
+
+# Jackknife CIs with the check-(d) groups (rebuilt with the same seed)
+set.seed(625)
+psu14a <- unique(data.frame(strata = eda$strata, psu = eda$psu)[eda$sdoh_state, ])
+psu14a <- psu14a[order(psu14a$strata, runif(nrow(psu14a))), ]
+psu14a$group <- (seq_len(nrow(psu14a)) - 1) %% G + 1
+grp_of <- function(rows) psu14a$group[match(paste(eda$strata[rows], eda$psu[rows]),
+                                            paste(psu14a$strata, psu14a$psu))]
+grps <- lapply(auc_specs, function(s) grp_of(s$rows))
+stopifnot(!anyNA(unlist(grps)))
+auc_stats <- function(r) {
+  a <- mapply(function(X, y, w, g) fit_auc(X, y, w * ifelse(g == r, 0, G / (G - 1))),
+              Xs, ys, ws, grps)
+  c(a, "M1 - covariates only" = a[[3]] - a[[1]], "M2: with - without exposures" = a[[5]] - a[[4]])
+}
+t_auc <- system.time(auc_reps <- sapply(seq_len(G), auc_stats))[["elapsed"]]
+auc_theta <- c(auc_in, "M1 - covariates only" = auc_in[[3]] - auc_in[[1]],
+               "M2: with - without exposures" = auc_in[[5]] - auc_in[[4]])
+auc_se <- sqrt((G - 1) / G * rowSums((auc_reps - auc_theta)^2))
+auc_tab <- tibble(model = names(auc_theta), auc = unname(auc_theta),
+                  lo = auc - 1.96 * auc_se, hi = auc + 1.96 * auc_se,
+                  auc_cv = c(unname(auc_cv), auc_cv[[3]] - auc_cv[[1]], auc_cv[[5]] - auc_cv[[4]]),
+                  n = c(sapply(ys, length), NA, NA))
+rm(Xs, auc_reps); invisible(gc())
+```
+
+```{r auc-show}
+kable(auc_tab %>% transmute(model, n = format(n, big.mark = ","),
+                            `AUC in-sample (95% CI)` = fmt_ci(auc, lo, hi, 3),
+                            `AUC cross-validated` = sprintf("%.3f", auc_cv)),
+      caption = sprintf("Weighted AUC of logistic models for FMD (jackknife CI, %d groups)", G))
+au <- function(m) auc_tab %>% filter(model == m)
+```
+
+**Interpretation.**
+
+* *The items alone.* Loneliness and support alone give an AUC of
+  `r sprintf("%.2f", au("Exposures only")$auc)`. The demographic and
+  socioeconomic covariates alone give
+  `r sprintf("%.2f", au("Covariates only")$auc)`.
+* *Added to the covariates.* The two items raise the AUC by
+  `r sprintf("%.3f", au("M1 - covariates only")$auc)`
+  (`r sprintf("%.3f to %.3f", au("M1 - covariates only")$lo, au("M1 - covariates only")$hi)`),
+  to `r sprintf("%.2f", au("M1 (covariates + exposures)")$auc)`. With the
+  possible mediators already in the model, they still add
+  `r sprintf("%.3f", au("M2: with - without exposures")$auc)`
+  (`r sprintf("%.3f to %.3f", au("M2: with - without exposures")$lo, au("M2: with - without exposures")$hi)`).
+* *Optimism.* Cross-validated and in-sample AUCs differ by at most
+  `r sprintf("%.3f", max(abs(auc_tab$auc_cv - auc_tab$auc)[1:5]))`, so
+  overfitting is negligible with this sample size.
+
+**Limits.** This is discrimination *within* the same survey and year; there
+is no external or temporal validation, and calibration in other populations
+is unknown. Discrimination of a current, self-reported state by other
+current self-reports is not prediction of future distress. The models were
+built to estimate associations, not tuned for prediction.
+
+## Population attributable fractions
+
+The standardized population attributable fraction (PAF) compares the
+observed prevalence of FMD, $P$, with the prevalence predicted if everyone
+had the reference level of the exposure, $P_0$:
+$\text{PAF} = 1 - P_0 / P$. $P_0$ is a predictive margin from the logistic
+M1 (the absolute-scale model); the Poisson version is shown for comparison.
+Its variance uses the influence values of both margins, on the
+$\log(1 - \text{PAF})$ scale.
+
+```{r paf}
+# Margin with several variables set to given levels, and its influence values
+cf_margin <- function(m, set) {
+  d <- des$data; sel <- m$ok; w <- des$w; W <- sum(w[sel])
+  tt <- delete.response(terms(m$fit)); nd <- d[sel, ]
+  for (v in names(set)) nd[[v]] <- factor(set[[v]], levels = levels(d[[v]]))
+  X <- model.matrix(tt, model.frame(tt, nd, xlev = m$fit$xlevels))[, names(m$coef), drop = FALSE]
+  eta <- drop(X %*% m$coef); p <- m$fam$linkinv(eta); pm <- sum(w[sel] * p) / W
+  g <- colSums(X * (w[sel] * m$fam$mu.eta(eta))) / W
+  z <- numeric(nrow(d)); z[sel] <- w[sel] * (p - pm) / W
+  list(pm = pm, z = z + drop(m$Z %*% g))
+}
+paf_one <- function(m, set, label, model) {
+  ob <- dom_inf(des, "fmd", m$ok)                     # observed prevalence
+  stopifnot(abs(ob$est - sum(des$w[m$ok] * fitted(m$fit)) / sum(des$w[m$ok])) < 1e-8)
+  cf <- cf_margin(m, set)
+  zl <- cf$z / cf$pm - ob$z / ob$est                  # influence of log(P0 / P)
+  l <- log(cf$pm / ob$est); se <- sqrt(lin_var(zl, des))
+  tibble(model = model, scenario = label, P = 100 * ob$est, P0 = 100 * cf$pm,
+         paf = 100 * (1 - exp(l)), lo = 100 * (1 - exp(l + 1.96 * se)),
+         hi = 100 * (1 - exp(l - 1.96 * se)))
+}
+paf_sets <- list(
+  "Everyone rarely/never lonely"          = list(lonely_m = "Rarely/Never"),
+  "Everyone always/usually supported"     = list(support_m = "Always/Usually"),
+  "Both"                                  = list(lonely_m = "Rarely/Never", support_m = "Always/Usually"))
+paf_tab <- bind_rows(lapply(names(paf_sets), function(k) bind_rows(
+  paf_one(l1, paf_sets[[k]], k, "logistic"), paf_one(p1, paf_sets[[k]], k, "Poisson"))))
+kable(paf_tab %>% transmute(scenario, model, `Observed FMD %` = round(P, 1),
+                            `FMD % in scenario` = round(P0, 1),
+                            `PAF % (95% CI)` = fmt_ci(paf, lo, hi, 1)),
+      caption = "Standardized population attributable fractions, M1 (main-model sample)")
+pf <- function(k, m = "logistic") paf_tab %>% filter(scenario == k, model == m)
+```
+
+**Interpretation.** In the logistic M1, FMD prevalence would be
+`r sprintf("%.1f%%", pf("Everyone rarely/never lonely")$P0)` instead of
+`r sprintf("%.1f%%", pf("Everyone rarely/never lonely")$P)` if everyone had
+the prevalence predicted for the rarely or never lonely, a PAF of
+`r sprintf("%.0f%%", pf("Everyone rarely/never lonely")$paf)`
+(`r sprintf("%.0f-%.0f%%", pf("Everyone rarely/never lonely")$lo, pf("Everyone rarely/never lonely")$hi)`).
+For support the PAF is
+`r sprintf("%.0f%%", pf("Everyone always/usually supported")$paf)`, and for
+both together
+`r sprintf("%.0f%%", pf("Both")$paf)`. The Poisson values are similar
+(`r sprintf("%.0f%%, %.0f%% and %.0f%%", pf("Everyone rarely/never lonely", "Poisson")$paf, pf("Everyone always/usually supported", "Poisson")$paf, pf("Both", "Poisson")$paf)`).
+
+**Limits.** A PAF is a counterfactual quantity. It equals the fraction of
+FMD that would be *prevented* by removing the exposure only if the
+association were causal, unconfounded and not due to reverse causation, and
+if the intervention changed nothing else. None of these can be assumed
+here. We therefore describe it as the fraction of FMD prevalence
+*statistically associated* with loneliness given the model, not as a
+preventable fraction (Rockhill et al., 1998). If part of the association
+reflects distress causing loneliness, the PAF overstates what reducing
+loneliness could achieve. It is best read as an indication of scale.
+
 # Summary
 
 1. **Main result (APR, M1).** Feeling lonely always or usually is associated
@@ -1747,7 +2064,21 @@ across iterations, so 10 iterations per chain appear sufficient.
    presentation. For the 14 statistics checked, the ratio of jackknife
    (100 groups) to linearised SE is 0.96-1.09. The bootstrap attempt was
    removed.
-8. **Still to do.** Cut the full report to the final length.
+8. **Beyond association (Section 6).**
+   * *E-values:* 7.3 for the loneliness APR (6.4 for its lower CI limit),
+     3.3 for support. They address unmeasured confounding only, not reverse
+     causation.
+   * *Screening:* "always/usually lonely" is specific (96%) but insensitive
+     (26%), with a PPV of 56%. Most adults with FMD do not report frequent
+     loneliness.
+   * *Discrimination:* adding the two items to the covariates raises the
+     weighted AUC from 0.71 to 0.80 (cross-validated 0.70 to 0.80). This is
+     discrimination within the same survey, not prediction of future
+     distress.
+   * *PAF:* 41% of FMD prevalence is statistically associated with
+     loneliness and 54% with loneliness or poor support (logistic M1). This
+     is not a preventable fraction.
+9. **Still to do.** Cut the full report to the final length.
 
 # Presentation Notes
 
@@ -1847,6 +2178,8 @@ results <- list(
   contr_logit = margin_contrasts(mg_lon_logit, des),
   margins_logit = margins_logit, contr_logit_tab = contr_logit_tab,
   em_same = em_same, dd_tab = dd_tab,
+  evalue_tab = evalue_tab, screen_tab = screen_tab, auc_tab = auc_tab, t_auc = t_auc,
+  paf_tab = paf_tab,
   fitted_gt1 = fitted_gt1, n_gt1 = sum(fitted(p1$fit) > 1), max_fitted = p1$max_fitted,
   em_wald = em_wald, em_wald_logit = em_wald_logit,
   em_tab = em_tab %>% select(-z), em_tab_logit = em_tab_logit %>% select(-z),
@@ -1876,6 +2209,11 @@ saveRDS(results, here("analysis", "results", "model_results.rds"))
   Epidemiology* 41:514-520.
 * Kott PS (2001). The delete-a-group jackknife. *Journal of Official
   Statistics* 17:521-526.
+* Rockhill B, Newman B, Weinberg C (1998). Use and misuse of population
+  attributable fractions. *American Journal of Public Health* 88:15--19.
 * Rubin DB (1987). *Multiple Imputation for Nonresponse in Surveys.* Wiley.
 * van Buuren S, Groothuis-Oudshoorn K (2011). mice: Multivariate imputation
   by chained equations in R. *Journal of Statistical Software* 45(3):1-67.
+* VanderWeele TJ, Ding P (2017). Sensitivity analysis in observational
+  research: introducing the E-value. *Annals of Internal Medicine*
+  167:268--274.
