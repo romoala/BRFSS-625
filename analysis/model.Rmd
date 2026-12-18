@@ -478,7 +478,7 @@ computes the variance with the survey package's own `svyrecvar()`. It
 therefore validates, for both links, the three steps that produce the main
 results: the margin influence values in `svy_margins()`, the contrasts in
 `margin_contrasts()` and the design variance in `lin_cov()`. This includes
-every number shown in the presentation: the M1 Poisson margins
+every number in the report: the M1 Poisson margins
 (9.2% vs 36.0%, difference 26.8 points, SE 1.46) and the within-support
 differences of the interaction figure. Agreement is closer for Poisson
 (about $10^{-8}$) than for logistic (about $10^{-5}$). This is consistent
@@ -1039,7 +1039,7 @@ Three p-values test three different null hypotheses.
 
 **Why the two scales disagree.** The baseline (least lonely) rises steeply
 with lower support: 6.6%, 19.0%, 22.2%. The most lonely rise less in
-relative terms: 35.6%, 55.9%, 58.1%. The ratio therefore falls (5.38 →
+relative terms: 35.6%, 55.9%, 58.1%. The ratio therefore falls (5.38 $\to$
 2.94 $\to$ 2.61), while the difference grows (29.0 $\to$ 36.9 $\to$ 35.9 points). This
 happens whenever the most lonely group's prevalence rises by more
 percentage points, but by a smaller proportion, than the baseline.
@@ -2060,8 +2060,8 @@ loneliness could achieve. It is best read as an indication of scale.
    * every standardized margin and contrast and its SE.
 
    The checks cover four full-design models (M1 and M1 + lonely x support,
-   Poisson and logistic), which include all numbers planned for the
-   presentation. For the 14 statistics checked, the ratio of jackknife
+   Poisson and logistic), which include all main numbers in the report. 
+   For the 14 statistics checked, the ratio of jackknife
    (100 groups) to linearised SE is 0.96-1.09. The bootstrap attempt was
    removed.
 8. **Beyond association (Section 6).**
@@ -2078,55 +2078,6 @@ loneliness could achieve. It is best read as an indication of scale.
    * *PAF:* 41% of FMD prevalence is statistically associated with
      loneliness and 54% with loneliness or poor support (logistic M1). This
      is not a preventable fraction.
-9. **Still to do.** Cut the full report to the final length.
-
-# Presentation Notes
-
-**Script (about 45 seconds).**
-
-> We asked whether loneliness and lack of emotional support are associated
-> with frequent mental distress, meaning 14 or more mentally unhealthy days
-> in the past month. We used the 2025 BRFSS social determinants module in
-> the 14 jurisdictions where every questionnaire version asked it: 61,056
-> adults in the main model. Our main model is a survey-weighted modified
-> Poisson regression, which gives adjusted prevalence ratios and accounts for
-> the strata and weights. We adjust for demographics, socioeconomic status
-> and state. Adults who feel lonely always or usually have 3.9 times the
-> prevalence of frequent mental distress of those rarely or never lonely;
-> standardized to the same population, that is about 42 versus 10 percent.
-> Lack of support roughly doubles it. These are cross-sectional
-> associations, so we cannot say whether loneliness leads to distress or
-> distress to loneliness.
-
-**Likely questions.**
-
-1. *Why 14 jurisdictions, not all 19 that fielded the module?* In five
-   states one questionnaire version has no module answers at all, so
-   missingness there depends on the version received. Adding their
-   answering respondents (102,182 in the model) gives a loneliness APR of
-   3.83 vs 3.91, so the restriction changes little.
-2. *Why APRs and not odds ratios?* FMD is common (about 40% among the most
-   lonely after standardization), so the OR (8.3) is more than twice the APR
-   (3.9) and easily misread as "times as likely". The logistic model is kept
-   as a secondary analysis, and its standardized contrasts agree in
-   direction.
-3. *Is the effect bigger at high income or with good support?* Only on the
-   ratio scale. In percentage points the evidence of a difference by income
-   is limited, and the excess is larger with poor support, clearly so in the
-   logistic model (p = 0.02) and less so in the Poisson model (p = 0.07). Ratios grow where
-   the baseline is low, so we report both scales.
-4. *You wrote your own survey estimator. How do you know it is right?* It
-   reproduces `svyglm()` with the survey package's own variance routine:
-   coefficients to machine precision, and every covariance element,
-   standardized prevalence, difference and SE to about $10^{-5}$ or better,
-   in four full-design models. A delete-a-group jackknife (100 groups), which
-   uses no linear approximation, gives SEs 0.96 to 1.09 times ours for the
-   14 statistics checked.
-5. *Why is 42/10 not 3.9?* The 3.9 is the adjusted prevalence ratio from
-   the Poisson model. The 42% vs 10% are standardized prevalences from the
-   logistic model, whose ratio is 4.35. The two models agree except in the
-   highest-risk groups, where the logistic model fits the data better. We
-   report both and say which number comes from which model.
 
 ```{r export, include=FALSE}
 # Small result objects for report/full_report.Rmd (no respondent-level data)
