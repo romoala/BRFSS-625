@@ -1,0 +1,520 @@
+---
+title: "Loneliness, Emotional Support and Frequent Mental Distress: A Design-Based Analysis of the 2025 BRFSS"
+author: "Juanran Zhang and Yunfei Shi"
+date: "BIOSTAT 625 Final Project \\quad|\\quad \\url{https://github.com/romoala/BRFSS-625}"
+output:
+  pdf_document:
+    number_sections: true
+    fig_width: 7
+    fig_height: 3.05
+geometry: "left=0.9in,right=0.9in,top=0.8in,bottom=0.8in"
+fontsize: 10pt
+header-includes:
+  - \usepackage[T1]{fontenc}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+  - \usepackage[compact]{titlesec}
+  - \titlespacing*{\section}{0pt}{7pt}{3pt}
+  - \titlespacing*{\subsection}{0pt}{5pt}{2pt}
+  - \usepackage{titling}
+  - \setlength{\droptitle}{-2.3em}
+  - \pretitle{\begin{center}\Large\bfseries}
+  - \posttitle{\par\end{center}\vspace{0.3em}}
+  - \preauthor{\begin{center}\normalsize}
+  - \postauthor{\par\end{center}\vspace{-0.2em}}
+  - \predate{\begin{center}\small}
+  - \postdate{\par\end{center}\vspace{0.2em}}
+  - \usepackage[font=small,labelfont=bf,skip=3pt]{caption}
+  - \usepackage{enumitem}
+  - \setlist{nosep, leftmargin=1.3em}
+  - \setlength{\parskip}{2.5pt}
+  - \renewenvironment{abstract}{\small\begin{center}\textbf{Abstract}\end{center}\vspace{-0.3em}\begin{quote}}{\end{quote}\vspace{0.1em}}
+---
+
+```{r setup, include=FALSE}
+# The 5-page report. Every number is read from files written by the analysis
+# code (analysis/model.Rmd, analysis/benchmark.R, analysis/validation.Rmd);
+# nothing is typed in by hand.
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center")
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+library(here)
+options(knitr.kable.NA = "")
+
+r   <- readRDS(here("analysis", "results", "model_results.rds"))
+bm  <- readRDS(here("analysis", "results", "benchmark.rds"))
+vl  <- readRDS(here("analysis", "results", "validation_results.rds"))
+chk <- bind_rows(vl$checks)
+
+big  <- function(x) format(x, big.mark = ",")
+pct1 <- function(x) sprintf("%.1f%%", x)
+pctx <- function(x) sprintf("%.1f\\%%", x)     # for raw LaTeX (the abstract)
+cit  <- function(e, l, h, d = 2) sprintf(paste0("%.", d, "f (%.", d, "f--%.", d, "f)"), e, l, h)
+pv   <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+row_of <- function(tab, ...) { x <- filter(tab, ...); stopifnot(nrow(x) == 1); x }
+apr   <- function(model, term) row_of(r$apr_tab, .data$model == !!model, .data$term == !!term)
+orr   <- function(model, term) row_of(r$or_tab,  .data$model == !!model, .data$term == !!term)
+em    <- function(tab, mod, grp) row_of(tab, modifier == mod, group == grp)
+crude <- function(var, lv) row_of(r$crude, variable == var, level == lv)
+expo  <- function(var, lv) row_of(r$expo, variable == var, level == lv)$pct
+mgl   <- function(ex, lv) row_of(r$margins_logit, exposure == ex, level == lv)
+mgp   <- function(ex, lv) row_of(r$margins_tab, exposure == ex, level == lv)
+ctl2  <- function(ex, lv) row_of(r$contr_logit_tab, exposure == ex, level == lv)
+ddx   <- function(k, gr, mod) row_of(r$dd_tab, modifier == k, group == gr, model == mod)
+ddt   <- function(x) sprintf("%.1f points (95%% CI %.1f to %.1f)", x$dd, x$dd_lo, x$dd_hi)
+evt   <- function(m, t) row_of(r$evalue_tab, model == m, term == t)
+sct   <- function(k, m) row_of(r$screen_tab, marker == k, measure == m)
+auct  <- function(m) row_of(r$auc_tab, model == m)
+paft  <- function(k, m = "logistic") row_of(r$paf_tab, scenario == k, model == m)
+sens_est <- function(a, t) row_of(r$sens, analysis == a, term == t)
+mi    <- function(mod, t) row_of(r$mi_cmp, model == mod, term == t)
+steps <- r$sample_steps$n
+
+a_lon  <- apr("M1 adjusted", "Lonely: Always/Usually")
+a_sup  <- apr("M1 adjusted", "Support: Rarely/Never")
+a0_lon <- apr("M0 crude", "Lonely: Always/Usually")
+a2_lon <- apr("M2 + possible mediators", "Lonely: Always/Usually")
+o_lon  <- orr("M1 adjusted", "Lonely: Always/Usually")
+lon_hi <- mgl("Loneliness", "Always/Usually")
+lon_lo <- mgl("Loneliness", "Rarely/Never")
+c_lon  <- ctl2("Loneliness", "Always/Usually")
+c_sup  <- ctl2("Emotional support", "Rarely/Never")
+gap_pp <- 100 * (lon_hi$pm - mgp("Loneliness", "Always/Usually")$pm)
+jk_rng <- range(r$jk_tab$ratio)
+```
+
+\begin{abstract}
+Loneliness and lack of emotional support are recognized public-health concerns. For a common outcome such as frequent mental distress (FMD), odds ratios and prevalence ratios diverge, and whether an association differs between groups depends on the scale on which it is measured. Using `r big(steps[4])` adults in the `r r$n_states14` jurisdictions that fielded the 2025 Behavioral Risk Factor Surveillance System (BRFSS) social-determinants module on every questionnaire, we estimated adjusted prevalence ratios (APRs) by survey-weighted modified Poisson regression and standardized prevalences by logistic regression, and examined effect modification on both scales. Because every estimate needs a design-based variance over a `r big(r$n_file)`-record design, we implemented and validated a linearization estimator that is substantially faster than the general-purpose route for variance-heavy steps. Frequent loneliness was associated with an APR of `r sprintf("%.2f", a_lon$est)` (95\% CI: `r sprintf("%.2f--%.2f", a_lon$lo, a_lon$hi)`). Logistic standardization yielded FMD prevalences of `r pctx(100 * lon_hi$pm)` and `r pctx(100 * lon_lo$pm)` among the most and least lonely groups, respectively; lack of support had an APR of `r sprintf("%.2f", a_sup$est)`. Apparent differences by income and support were largely scale-dependent, while the absolute excess fell with age. The association was robust to the analytic choices examined but, being cross-sectional, does not establish direction.
+\end{abstract}
+
+# Introduction
+
+Loneliness, the feeling that one's relationships are inadequate, is
+associated with higher mortality (Holt-Lunstad et al., 2015) and was the
+subject of a 2023 U.S. Surgeon General's advisory (Office of the Surgeon
+General, 2023). A CDC report using the 2022 BRFSS documented associations
+of social isolation and lack of support with FMD (Bruss et al., 2024). The 2025 BRFSS includes a direct question about the
+frequency of loneliness, a subjective experience distinct from social isolation.
+
+**Analytical approach.** We examine loneliness and emotional support jointly
+in three ordered levels, estimate associations on both the relative and
+absolute scales, and assess effect modification on both scales (Knol and
+VanderWeele, 2012). We also implement and validate a computationally efficient
+design-based estimator for the repeated variance calculations.
+
+**Research questions.** *Q1.* How strongly are loneliness and lack of
+emotional support associated with FMD, adjusted for each other and for
+socio-demographic factors? *Q2.* How large is the association on the
+absolute scale, and how far do odds ratios diverge from prevalence ratios?
+*Q3.* Does the association differ by income, support and age, and does the
+answer depend on the scale? *Q4.* Are the answers robust to analytic
+choices, and how far can they be taken towards causation and screening?
+
+# Data and Methods
+
+## Data, population and variables
+
+The 2025 BRFSS public file (CDC, 2025) has `r big(r$n_file)` respondents. It is a
+stratified sample in which each respondent is a primary sampling unit
+(PSU), with raked final weights (`_LLCPWT`); all estimates use the weights,
+strata and PSUs, and subgroups are analyzed as domains of the full design.
+The loneliness and support items belong to an optional module that CDC
+lists, with `_LLCPWT`, for 19 jurisdictions of this file. In five of them
+the respondents who received the single questionnaire, rather than a split
+version, have no module answers, so missingness would depend on the
+questionnaire received; the analysis uses the other `r r$n_states14`. Of
+`r big(steps[1])` respondents there, `r big(steps[4])`
+(`r big(r$sample_steps$fmd_events[4])` with FMD) answered both items and had
+complete outcome and covariates.
+
+For respondent $i$, the outcome is $Y_i = 1$ if 14 or more of the past 30
+days were mentally unhealthy (FMD, `_MENT14D` = 3), and 0 otherwise for
+valid responses. FMD is an individual-level indicator, not a diagnosis. The exposures are
+loneliness $L_i \in \{0,1,2\}$ (rarely or never [reference], sometimes,
+always or usually) and lack of support $S_i \in \{0,1,2\}$ (support always
+or usually [reference], sometimes, rarely or never). The exploratory analysis
+(`analysis/EDA.pdf`) guided these choices: neither five-point item is linear
+on the log-odds scale (FMD prevalence was 16 points lower with support
+"never" than "rarely"), their cross-classification has sparse cells, and the
+weights carry a Kish design effect of 4.4 (effective sample size about
+14,400), hence three levels and design-based inference throughout. The
+covariates $\mathbf{z}_i$ of the main model M1 are age (six groups), sex,
+race and ethnicity, education, income (with a missing category),
+employment, marital status and jurisdiction, the characteristics on which
+lonely adults differed most. Model M0 contains the exposures only; M2 adds
+possible mediators (depression diagnosis, physical health, sleep,
+exercise), which are kept out of M1 because they may lie on the pathway.
+
+## Statistical models
+
+**Relative scale: modified Poisson regression.** The target is the
+conditional prevalence $\pi(l, s, \mathbf{z}) = \Pr(Y = 1 \mid L = l, S = s, \mathbf{z})$,
+which equals the conditional mean because $Y$ is binary. With a log link, $\log \pi = \mathbf{x}(l, s, \mathbf{z})^\top \boldsymbol\beta$,
+where $\mathbf{x}(l, s, \mathbf{z})$ holds an intercept, indicators of the
+non-reference levels of $L$ and $S$, and $\mathbf{z}$. For two adults who
+differ only in loneliness the prevalence ratio is
+$\pi(2, s, \mathbf{z}) / \pi(0, s, \mathbf{z}) = \exp(\beta_{L2})$, the APR.
+We target the prevalence ratio because FMD is common: the odds ratio,
+$\mathrm{OR} = \mathrm{PR} \times (1-\pi_{\mathrm{ref}})/(1-\pi_{\mathrm{exp}})$
+with $\pi_{\mathrm{ref}}$ and $\pi_{\mathrm{exp}}$ the prevalences at the
+reference and compared levels, is a different measure that is easily misread as a prevalence ratio.
+Log-binomial regression often fails to converge with many covariates; the
+modified Poisson approach (Zou, 2004) instead solves the weighted score
+equations $\sum_i d_i w_i \mathbf{x}_i \{Y_i - \exp(\mathbf{x}_i^\top\boldsymbol\beta)\} = \mathbf{0}$
+($d_i$ domain indicator, $w_i$ weight). These give a consistent estimate
+whenever the mean model holds, and a sandwich variance, computed by Taylor
+linearization over the design (Binder, 1983), needs no Poisson variance
+assumption; robust variance estimation does not correct misspecification of
+the mean model.
+
+**Absolute scale: logistic standardized prevalences.** The standardized
+prevalence at loneliness level $l$ is
+$m_l = \sum_i d_i w_i \hat\pi(l, S_i, \mathbf{z}_i) / \sum_i d_i w_i$
+(Graubard and Korn, 1999), everyone's predicted probability with loneliness set to
+$l$, averaged over the population; $100(m_l - m_0)$ is the excess in percentage
+points. Because these are averages of fitted probabilities, they come from
+the logistic model, whose predictions stay in $(0, 1)$. The Poisson model
+gave fitted values above 1 for `r big(r$n_gt1)` respondents and was less
+well calibrated over deciles of predicted probability (mean absolute error
+`r sprintf("%.2f", r$cal_sum[[2]][r$cal_sum$model == "Poisson"])` vs
+`r sprintf("%.2f", r$cal_sum[[2]][r$cal_sum$model == "logistic"])` points).
+Unless otherwise stated, adjusted ratios are Poisson APRs and standardized prevalences are logistic margins.
+
+**Effect modification, robustness and scope.** Interactions of loneliness
+with income, support and age, chosen from the exploratory analysis, were
+added to M1 one at a time. Wald tests assessed interaction terms on the
+relative scale (APR for Poisson, OR for logistic) and equality of the
+most-vs-least-lonely difference $m_2 - m_0$ across groups on the absolute
+scale, using both working models. Sensitivity analyses varied the population, the
+exposure coding, the covariates and the handling of missing data (multiple
+imputation; van Buuren and Groothuis-Oudshoorn, 2011). E-values
+(VanderWeele and Ding, 2017), screening accuracy, weighted AUC and
+attributable fractions (Rockhill et al., 1998) describe how far the
+association can be taken.
+
+## Computational challenge and implementation
+
+**Why the computation is demanding.** Every estimate needs a design-based
+variance computed over all `r big(r$n_file)` PSUs and 2,090 strata,
+because the sample is a domain of the full design. Standardized prevalences
+need influence values that combine the averaging step with the uncertainty
+of $\hat{\boldsymbol\beta}$, which `survey::svyglm()` (Lumley, 2004) does
+not return. And the analysis repeats these steps many times: two links for
+every model, margins within 11 modifier groups, 10 imputed data sets, 400
+jackknife refits and 555 refits for the AUCs.
+
+**Where the cost lies.** Table \ref{tab:bench} compares the two computational workflows,
+with design objects built once on both sides. The
+bottleneck is the design-based variance rather than the regression: of the
+`r sprintf("%.1f", bm$fit_survey)` s that `svyglm()` needs for M1, the
+variance step alone takes `r sprintf("%.1f", bm$svyrecvar)` s, whereas the
+weighted fit takes about `r sprintf("%.1f", bm$fast_glm)` s.
+
+```{r tab-bench}
+bt <- tibble(
+  Task = c("One model fit with full covariance matrix", "Variance step alone (same influence values)",
+           "Standardized prevalences: 3 levels, 2 contrasts with SEs", "One jackknife replicate (point estimates only)"),
+  `survey package` = sprintf("%.2f s", c(bm$fit_survey, bm$svyrecvar, bm$svyglm_influence + bm$margins_survey,
+                                         bm$rep_svyglm_svrep)),
+  `This project` = sprintf("%.2f s", c(bm$fit_fast, bm$fast_lincov, bm$margins_fast, bm$rep_glmfit_prebuilt)),
+  Speedup = sprintf("%.1fx", c(bm$fit_survey / bm$fit_fast, bm$svyrecvar / bm$fast_lincov,
+                               (bm$svyglm_influence + bm$margins_survey) / bm$margins_fast,
+                               bm$rep_svyglm_svrep / bm$rep_glmfit_prebuilt)))
+kable(bt, format = "latex", booktabs = TRUE, linesep = "", label = "bench",
+      caption = sprintf("Workflow timing for M1 (medians; %s, R %s). Speedup = survey time / our time (below 1: slower). The survey margin timing includes the influence-enabled fit; our route reuses the existing fitted model.",
+                        bm$session[["cpu"]], sub("R version ([0-9.]+).*", "\\1", bm$session[["R"]]))) %>%
+  kable_styling(font_size = 8.5, latex_options = "hold_position")
+```
+
+**Implementation.** With coefficient influence values
+$\boldsymbol\psi_i = A^{-1} d_i w_i \mathbf{x}_i (Y_i - \hat\mu_i)$,
+$A = \sum_i d_i w_i v(\hat\mu_i) \mathbf{x}_i \mathbf{x}_i^\top$, the design
+variance is
+$\sum_h \frac{n_h}{n_h-1} \sum_j (\mathbf{t}_{hj} - \bar{\mathbf{t}}_h)(\mathbf{t}_{hj} - \bar{\mathbf{t}}_h)^\top$,
+where $\mathbf{t}_{hj}$ is the total of $\boldsymbol\psi_i$ in PSU $j$ of
+stratum $h$ (single-PSU strata are centered at the overall mean). A standardized prevalence has influence values
+$u_{il} = d_i w_i (\hat\pi_{il} - m_l)/W + \boldsymbol\delta_l^\top \boldsymbol\psi_i$
+with the analytic gradient
+$\boldsymbol\delta_l = W^{-1}\sum_i d_i w_i \mu'(\eta_{il}) \mathbf{x}_{il}$.
+Here $\mu(\cdot)$ is the inverse link with derivative $\mu'$, $v(\cdot)$ the
+variance function ($\mu$ for Poisson, $\mu(1-\mu)$ for logistic),
+$\hat\mu_i = \mu(\mathbf{x}_i^\top\hat{\boldsymbol\beta})$; $\mathbf{x}_{il}$,
+$\eta_{il} = \mathbf{x}_{il}^\top\hat{\boldsymbol\beta}$ and
+$\hat\pi_{il} = \mu(\eta_{il})$ are respondent $i$'s terms, linear predictor
+and fitted prevalence with loneliness set to $l$; $W = \sum_i d_i w_i$; and
+$n_h$ and $\bar{\mathbf{t}}_h$ are the number of PSUs in stratum $h$ and
+their mean total.
+The savings in Table \ref{tab:bench} come from computing the variance as
+two grouped sums (`rowsum()`) and one cross-product, from the analytic
+gradient (one weighted column sum instead of $2q = 108$ re-evaluations of
+the margin), and from reusing $\boldsymbol\psi_i$ for every margin, contrast
+and test of a model. For $N$ records, $P$ PSUs, $n$ domain respondents and
+$q$ coefficients, the variance step costs $O(Nq + Pq^2)$, and the analytic
+gradient of a margin $O(nq)$ instead of the $O(nq^2)$ of a numerical
+gradient. The savings do not extend to replicate refits, where the
+`survey` package was faster in this benchmark.
+
+**Validation.** Table \ref{tab:val} summarizes the implementation checks
+of the separate validation document (`analysis/validation.pdf`;
+`r nrow(chk)` checks, `r ifelse(all(chk$result == "pass"), "all passed", "NOT ALL PASSED")`);
+the independent route uses `svyglm` influence functions, numerical gradients
+and `svyrecvar()`.
+*Approximation:* a delete-a-group jackknife (Kott, 2001; 100 groups) gave
+standard errors `r sprintf("%.2f--%.2f", jk_rng[1], jk_rng[2])` times the
+linearized ones.
+
+```{r tab-val}
+vf  <- function(x) sprintf("%.0e", x)
+mc  <- vl$model_cmp; tg <- mc[mc$dropped == 0, ]
+cov <- vl$coverage
+val_tab <- tibble(
+  Check = c("25 variables vs official codebook (all codes)",
+            "Sample sizes and FMD cases, every step",
+            sprintf("%d model fits vs svyglm: coefficients / covariances", nrow(mc)),
+            sprintf("%d within-group margins and SEs; additive tests; differences of differences", nrow(vl$em_cmp)),
+            sprintf("%d reported APRs/ORs and CIs; weighted prevalences", nrow(vl$est_cmp)),
+            "PAF intervals; pooled MI estimates; weighted AUCs",
+            "Synthetic clustered design: 95% CI coverage (log PR / difference)",
+            "Complete re-run without caches"),
+  Result = c(sprintf("%s of %s frequencies equal", sum(as.integer(sub("/.*", "", vl$variable_table$freq_ok))),
+                     sum(as.integer(sub(".*/", "", vl$variable_table$freq_ok)))),
+             "reproduced exactly",
+             sprintf("max diff %s / %s (scaled)", vf(max(mc$coef)), vf(max(tg$cov_tight))),
+             sprintf("max rel. SE diff %s; chi-square %s", vf(max(vl$em_cmp$r_se_diff, vl$em_cmp$r_se_lr)),
+                     vf(max(vl$test_cmp$rel))),
+             sprintf("max rel. diff %s; %s", vf(max(vl$est_cmp$rel)), vf(max(vl$prev_cmp$r_se))),
+             sprintf("max diff %s pp; %s; %s", vf(max(vl$paf_cmp$d)), vf(max(vl$mi_cmp$rel)),
+                     vf(max(abs(vl$auc_cmp$auc - vl$auc_cmp$auc_r)))),
+             sprintf("%.1f%% / %.1f%% (ignoring clusters: %.1f%% / %.1f%%)", 100 * cov$coverage[1], 100 * cov$coverage[3],
+                     100 * cov$coverage[2], 100 * cov$coverage[4]),
+             sprintf("%d of %d result objects identical", sum(vl$rerun$identical), nrow(vl$rerun))))
+kable(val_tab, format = "latex", booktabs = TRUE, linesep = "", label = "val", escape = TRUE,
+      caption = "Implementation validation (analysis/validation.pdf). Differences are absolute unless marked relative.") %>%
+  kable_styling(font_size = 8, latex_options = "hold_position")
+```
+
+# Results
+
+The weighted prevalence of FMD was `r pct1(100 * crude("overall", "All")$est)`,
+and `r pct1(expo("lonely_m", "Always/Usually"))` of adults were lonely always
+or usually.
+
+**Q1--Q2: size of the association.** Both exposures showed graded
+associations (Table \ref{tab:main}). Adjustment reduced the loneliness APR
+from `r sprintf("%.2f", a0_lon$est)` to `r sprintf("%.2f", a_lon$est)`, and
+the M2 estimate was `r sprintf("%.2f", a2_lon$est)` after adding possible
+mediators on its smaller complete-case sample. On the absolute scale, standardized FMD prevalence was
+`r pct1(100 * lon_hi$pm)` for the most and `r pct1(100 * lon_lo$pm)` for the
+least lonely, `r sprintf("%.1f", c_lon$diff_pp)` points apart; for support
+rarely or never the excess was `r sprintf("%.1f", c_sup$diff_pp)` points.
+The odds ratio for loneliness was `r sprintf("%.1f", o_lon$est)`, more than
+twice the APR, as expected for a common outcome.
+
+```{r tab-main}
+ap <- r$apr_tab %>% filter(model %in% c("M0 crude", "M1 adjusted", "M2 + possible mediators")) %>%
+  transmute(model, term, v = cit(est, lo, hi)) %>% pivot_wider(names_from = model, values_from = v)
+nm <- function(ex, lv) paste0(ifelse(ex == "Loneliness", "Lonely: ", "Support: "), lv)
+lg <- r$margins_logit %>% transmute(term = nm(exposure, level), prev = cit(100 * pm, 100 * lo, 100 * hi, 1)) %>%
+  left_join(r$contr_logit_tab %>% transmute(term = nm(exposure, level), diff = cit(diff_pp, diff_lo, diff_hi, 1)),
+            by = "term")
+tab <- lg %>% left_join(ap, by = "term") %>% mutate(across(everything(), ~ replace_na(.x, "ref"))) %>%
+  select(term, `M0 crude`, `M1 adjusted`, `M2 + possible mediators`, prev, diff)
+kable(tab, format = "latex", booktabs = TRUE, linesep = "", label = "main",
+      col.names = c("", "M0", "M1", "M2", "Std. prevalence, %", "Difference, pp"),
+      caption = sprintf("APRs (Poisson; 95\\%% CI) and standardized FMD prevalence with differences from the reference level (logistic M1). n = %s (M0, M1), %s (M2).",
+                        big(steps[4]), big(steps[5]))) %>%
+  add_header_above(c(" " = 1, "APR (relative scale)" = 3, "Absolute scale (logistic M1)" = 2)) %>%
+  kable_styling(font_size = 8.5, latex_options = "hold_position")
+```
+
+**Q3: differences between groups.** On the ratio scale all three
+interactions were significant in the Poisson models: the loneliness APR
+rose with income (`r sprintf("%.2f", em(r$em_tab, "income", "<$25k")$ratio)`
+to `r sprintf("%.2f", em(r$em_tab, "income", "$100k+")$ratio)`) and was
+largest with good support. On the absolute scale (Figure \ref{fig:main}B)
+the picture differs. The excess showed no clear difference by income
+(logistic `r pv(r$add_tests_logit$p[1])`, Poisson `r pv(r$add_tests$p[1])`);
+the rising ratio mainly reflects lower FMD among the least lonely at higher
+income (`r pct1(em(r$em_tab_logit, "income", "<$25k")$pm_low)` to
+`r pct1(em(r$em_tab_logit, "income", "$100k+")$pm_low)`). The excess was
+larger, not smaller, with poor support, by
+`r ddt(ddx("support", "Rarely/Never", "logistic"))` for support rarely or
+never (`r pv(r$add_tests_logit$p[2])`), though less clearly with the Poisson
+model (`r pv(r$add_tests$p[2])`). It fell with age, from
+`r sprintf("%.0f", em(r$em_tab_logit, "age", "18-39")$diff_pp)` points at
+18--39 to `r sprintf("%.0f", em(r$em_tab_logit, "age", "65+")$diff_pp)` at
+65 and over (p < 0.001 in both models).
+
+```{r fig-main, fig.height = 3.3, fig.cap = "\\label{fig:main}(A) Standardized FMD prevalence by exposure level (M1, 95\\% CI). (B) Most vs least lonely within each group on the two scales: APR (Poisson, log scale; top) and excess FMD in percentage points (both working models; bottom)."}
+cols <- c(logistic = "#D7191C", Poisson = "#2C7BB6")
+dA <- bind_rows(r$margins_logit %>% mutate(model = "logistic"), r$margins_tab %>% mutate(model = "Poisson")) %>%
+  mutate(across(c(pm, lo, hi), ~ 100 * .x),
+         level = factor(level, c("Rarely/Never", "Sometimes", "Always/Usually")),
+         exposure = factor(exposure, c("Loneliness", "Emotional support")))
+pA <- ggplot(dA, aes(level, pm, colour = model)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.45), size = 0.25, na.rm = TRUE) +
+  facet_wrap(~ exposure, scales = "free_x") + scale_colour_manual(values = cols) +
+  labs(x = NULL, y = "Std. FMD prevalence, %", colour = NULL, tag = "A")
+dB <- bind_rows(r$em_tab %>% mutate(model = "Poisson"), r$em_tab_logit %>% mutate(model = "logistic")) %>%
+  mutate(group = factor(group, unique(r$em_tab$group)),
+         modifier = factor(modifier, c("income", "support", "age"), c("Income", "Support", "Age")))
+pB <- ggplot(dB, aes(group, diff_pp, colour = model)) +
+  geom_pointrange(aes(ymin = diff_lo, ymax = diff_hi), position = position_dodge(width = 0.5), size = 0.25) +
+  facet_grid(. ~ modifier, scales = "free_x", space = "free_x") + scale_colour_manual(values = cols) +
+  labs(x = NULL, y = "Most - least lonely, pp", colour = NULL, tag = "B")
+pR <- ggplot(r$em_tab %>% mutate(group = factor(group, unique(r$em_tab$group)),
+                                  modifier = factor(modifier, c("income", "support", "age"), c("Income", "Support", "Age"))),
+             aes(group, ratio)) +
+  geom_pointrange(aes(ymin = ratio_lo, ymax = ratio_hi), colour = cols[["Poisson"]], size = 0.25) +
+  scale_y_log10() + facet_grid(. ~ modifier, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = "APR (log scale)", tag = "B") + theme(axis.text.x = element_blank())
+pB <- pB + labs(tag = NULL)
+(pA + (pR / pB + plot_layout(heights = c(1, 1.3))) + plot_layout(widths = c(1, 1.6), guides = "collect")) &
+  theme_minimal(base_size = 9) &
+  theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+        axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+**Q4: robustness and scope.** The loneliness APR changed little across the
+sensitivity analyses, including multiple imputation (Table \ref{tab:sens});
+alternative binary coding gave an APR of
+`r sprintf("%.2f", sens_est("MMWR binary exposures", "Lonely: Lonely")$est)`,
+for a different exposure contrast. The two working models showed similar
+qualitative patterns; their absolute
+estimates for the most lonely differed by `r sprintf("%.0f", gap_pp)` points,
+and truncating Poisson predictions at 1 widened rather than explained the
+gap. The E-value of
+`r sprintf("%.1f", evt("M1 adjusted", "Lonely: Always/Usually")$e_point)`
+quantifies the minimum equal-strength associations, on the ratio scale,
+that unmeasured confounding would need with exposure and outcome to explain
+away the point estimate, under the E-value framework. As a screening question, frequent loneliness
+identified only `r sprintf("%.0f%%", sct("Lonely always/usually", "sensitivity")$est)`
+of adults with FMD (positive predictive value
+`r sprintf("%.0f%%", sct("Lonely always/usually", "PPV")$est)`); the two items
+raised the weighted AUC of a covariate-only model by
+`r sprintf("%.3f", auct("M1 - covariates only")$auc)`, and
+`r sprintf("%.0f%%", paft("Everyone rarely/never lonely")$paf)` was the model-based population attributable fraction for the scenario
+in which everyone was rarely or never lonely.
+
+```{r tab-sens}
+sw <- r$sens_wide %>% filter(!analysis %in% c("M1, without PA cell", "M1, HI + WI")) %>%
+  transmute(Analysis = recode(analysis, "Main (M1)" = "Main analysis (M1)",
+                              "MMWR binary exposures" = "CDC binary coding*",
+                              "All 19 states" = "All 19 jurisdictions",
+                              "M1 + living alone, without PA cell" = "+ living alone (without PA cell phones)",
+                              "M1 + sexual orientation, HI + WI" = "+ sexual orientation (HI, WI only)"),
+            n = big(n), lonely, support, added)
+mi_row <- tibble(Analysis = "Multiple imputation (10 imputations)", n = big(steps[3]),
+                 lonely = mi("M1, MI", "Lonely: Always/Usually")$ci,
+                 support = mi("M1, MI", "Support: Rarely/Never")$ci, added = "")
+sw <- bind_rows(sw[1:5, ], mi_row, sw[-(1:5), ]) %>%
+  mutate(across(c(lonely, support, added), ~ gsub("-", "--", .x)))
+kable(sw, format = "latex", booktabs = TRUE, linesep = "", label = "sens",
+      col.names = c("Analysis", "n", "Lonely always/usually", "Support rarely/never", "Added variable"),
+      caption = "Sensitivity analyses: APR (95\\% CI), Poisson with the M1 covariates. *Lonely at least sometimes; support sometimes or less. Added variable: living alone; lesbian, gay, bisexual or other vs straight.") %>%
+  kable_styling(font_size = 8, latex_options = "hold_position")
+```
+
+# Discussion and Conclusions
+
+**Q1--Q2: a strong, graded association that needs both scales.** Frequent
+loneliness was associated with about fourfold adjusted FMD prevalence;
+logistic standardization indicated an excess of roughly 30 percentage
+points. Lack of support was associated with about twofold adjusted
+prevalence. The graded coding distinguishes occasional from frequent
+loneliness. Interpreting odds ratios as prevalence ratios would roughly
+double the apparent strength.
+
+**Q3: which group "matters more" depends on the scale.** Loneliness appears
+to matter more at higher income and with good support only in ratio terms,
+because FMD is rarer among the least lonely in those groups. On the absolute scale, the excess prevalence is largest among younger
+adults, possibly larger without emotional support (the evidence depends on
+the working model), and not clearly different by income. A single interaction test on the ratio scale
+would have suggested the opposite for support.
+
+**Q4: robust, but not causal.** The association remained positive across all specifications examined, with similar APRs across alternative populations, age specifications and missing-data methods.
+The E-value suggests robustness to unmeasured confounding under its
+assumptions, but the cross-sectional design cannot establish direction:
+distress may also contribute to loneliness. The model-based attributable
+fraction should not be interpreted as preventable cases. As a single
+question, frequent loneliness flags a group with high FMD prevalence but
+misses most adults with FMD.
+
+**Limitations.** Single self-reported items; `r r$n_states14` jurisdictions
+rather than the nation; weights not adjusted for module non-response;
+residual confounding (sexual orientation available for this analysis in
+only two jurisdictions); absolute estimates for the highest-prevalence group that depend on the working
+model; and three modifiers tested on two scales without multiplicity
+adjustment, so the support result is suggestive.
+
+**Conclusion.** Loneliness is a strong and robust marker of frequent mental
+distress. We suggest that surveillance reports present prevalence ratios
+together with standardized differences rather than odds ratios alone, and
+longitudinal data are needed to establish whether reducing loneliness
+reduces distress. Methodologically, a validated design-based estimator made
+the many variance computations of this analysis practical.
+
+**Data and code availability.** All code is in the public repository; the
+README gives the run order. The raw BRFSS file (`LLCP2025.XPT`) is not
+redistributed and is downloaded from the CDC website. Rendering
+`analysis/model.Rmd` and then this report in R (R Core Team, 2025)
+reproduces every number; `analysis/benchmark.R` and `analysis/validation.Rmd`
+reproduce Tables \ref{tab:bench} and \ref{tab:val}.
+
+# References {-}
+
+\footnotesize
+\setlength{\parskip}{0.5pt}
+
+Binder DA (1983). On the variances of asymptotically normal estimators from complex surveys. *Int Stat Rev* 51(3):279--292.
+
+Bruss KV, Seth P, Zhao G (2024). Loneliness, lack of social and emotional support, and mental health issues --- United States, 2022. *MMWR Morb Mortal Wkly Rep* 73(24):539--545.
+
+Centers for Disease Control and Prevention (CDC) (2025). *Behavioral Risk Factor Surveillance System Survey Data, 2025*. Atlanta, GA: U.S. Department of Health and Human Services, CDC.
+
+Graubard BI, Korn EL (1999). Predictive margins with survey data. *Biometrics* 55(2):652--659.
+
+Holt-Lunstad J, Smith TB, Baker M, Harris T, Stephenson D (2015). Loneliness and social isolation as risk factors for mortality: a meta-analytic review. *Perspect Psychol Sci* 10(2):227--237.
+
+Knol MJ, VanderWeele TJ (2012). Recommendations for presenting analyses of effect modification and interaction. *Int J Epidemiol* 41(2):514--520.
+
+Kott PS (2001). The delete-a-group jackknife. *J Off Stat* 17(4):521--526.
+
+Lumley T (2004). Analysis of complex survey samples. *J Stat Softw* 9(8):1--19.
+
+Office of the Surgeon General (2023). *Our Epidemic of Loneliness and Isolation: The U.S. Surgeon General's Advisory on the Healing Effects of Social Connection and Community*. Washington, DC: U.S. Department of Health and Human Services.
+
+R Core Team (2025). *R: A Language and Environment for Statistical Computing* (version 4.5.2). Vienna: R Foundation for Statistical Computing.
+
+Rockhill B, Newman B, Weinberg C (1998). Use and misuse of population attributable fractions. *Am J Public Health* 88(1):15--19.
+
+van Buuren S, Groothuis-Oudshoorn K (2011). mice: Multivariate imputation by chained equations in R. *J Stat Softw* 45(3):1--67.
+
+VanderWeele TJ, Ding P (2017). Sensitivity analysis in observational research: introducing the E-value. *Ann Intern Med* 167(4):268--274.
+
+Zou G (2004). A modified Poisson regression approach to prospective studies with binary data. *Am J Epidemiol* 159(7):702--706.
+
+\normalsize
+\setlength{\parskip}{2.5pt}
+
+# Contributions {-}
+
+**Juanran Zhang:** Research conceptualization, statistical analysis design,
+development of AI-assisted computational workflows, evaluation of
+statistical and computational methods, sensitivity analyses,
+interpretation of results, and preparation of the presentation and final
+report.
+
+
+**Yunfei Shi:** Selected the dataset, prepared the proposal, presented the data and exploratory analysis, reviewed and revised the EDA and modeling code, and wrote the README.\newline\phantom{x}
+
+# Use of Generative AI {-}
+We used Claude Code and ChatGPT throughout the project to assist with R programming, statistical and computational implementation, literature review, validation, report preparation and language modification. We directed the analytical workflow, made and reviewed methodological decisions, and evaluated the generated results and interpretations. All computations were performed locally in R using publicly available BRFSS data.
+
+AI-assisted outputs were verified through comparisons with the `survey` package and independent computations, official codebook checks, sample reconstruction, synthetic-data testing, and reproducibility checks. Numerical results in the reports are generated directly from the analysis code. Further details are documented in `analysis/validation.pdf`. 
