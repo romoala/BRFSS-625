@@ -123,8 +123,8 @@ above who also meet one more condition (the code above: `dom`, `dom_fmd`,
 
 * *Respondents $\to$ domain.* The domain (`analysis_domain`) is
   `sdoh_state & !is.na(lonely) & !is.na(support)`. The first condition picks
-  the 14 jurisdictions in which every questionnaire version has module
-  responses (`state_tab$all_versions`, EDA Section 3). Within them, everyone
+  the 14 jurisdictions in which every questionnaire (the single
+  questionnaire and each split version) has module responses (`state_tab$all_versions`, EDA Section 3). Within them, everyone
   was meant to be asked, so the
   `r format(sum(eda$sdoh_state) - sum(dom), big.mark = ",")` respondents
   dropped here are **individual non-response**: the interview ended before the
@@ -144,14 +144,16 @@ above who also meet one more condition (the code above: `dom`, `dom_fmd`,
 
 **The 14 jurisdictions and the 19-state check.** The five other module
 states (Kansas, Maine, Massachusetts, Nebraska, Utah) have a different kind of
-gap: **version-level blanks**. Their questionnaire version 0 has no module
-answers at all (138-445 respondents per state), so those respondents are
-missing by design, not because they declined. Restricting the main analysis
-to the 14 jurisdictions means module missingness never depends on the version
-a respondent received. The "All 19 states" sensitivity analysis (Section 5)
+gap: **questionnaire-level blanks**. Their respondents who received the
+single questionnaire (`QSTVER` 10 or 20; the EDA calls this "version 0")
+have no module answers at all (138-445 respondents per state), while those
+who received a split version do. These respondents are missing by design,
+not because they declined. Restricting the main analysis to the 14
+jurisdictions means module missingness never depends on the questionnaire a
+respondent received. The "All 19 states" sensitivity analysis (Section 5)
 adds the answering respondents of the five states. It tests whether this
 restriction changes the estimates: the loneliness APR is 3.83 there vs 3.91
-in the main model. It does not repair the blank version, whose respondents
+in the main model. It does not repair the blank single-questionnaire records, whose respondents
 remain absent.
 
 # Design-Based Regression
@@ -316,17 +318,21 @@ check_full <- tibble(family = "poisson (full design, M1)",
 rm(sd_full, ref_full); invisible(gc())
 kable(bind_rows(check_small, check_full), digits = 10,
       caption = "Largest relative difference from svyglm (coefficients and SEs)")
-# Probable reason for SE agreement to ~1e-5 rather than 1e-15: svyglm takes the
+# Reason for SE agreement to ~1e-5 rather than 1e-15: svyglm takes the
 # information matrix from the last IRLS iteration, we from the converged
-# coefficients (not separately verified)
+# coefficients (verified in validation.Rmd, check E1: with a tight convergence
+# criterion in svyglm the differences fall to ~1e-8)
 stopifnot(all(bind_rows(check_small, check_full)[, -1] < 1e-4))
 ```
 
 Our estimates agree with `svyglm()` to machine precision for the
-coefficients and to about $10^{-5}$ (relative) for the standard errors. A
-likely reason for the small SE difference is that `svyglm()` builds the
-information matrix from the last IRLS iteration and we build it from the
-converged coefficients; we have not verified this separately.
+coefficients and to about $10^{-5}$ (relative) for the standard errors. The
+small SE difference arises because `svyglm()` builds the information matrix
+from the working weights of its last IRLS iteration, while we build it at
+the converged coefficients. `validation.Rmd` (check E1) confirms this: when
+`svyglm()` is iterated to a much tighter convergence criterion, the scaled
+covariance differences fall from up to about $10^{-4}$ to below $10^{-7}$
+for every model without aliased terms.
 
 **Timing.** Speed is *not* the main gain here. On the full design M1 took
 `r sprintf("%.1f", t_svy)` s with `svydesign()` + `svyglm()` and
@@ -484,7 +490,8 @@ differences of the interaction figure. Agreement is closer for Poisson
 (about $10^{-8}$) than for logistic (about $10^{-5}$). This is consistent
 with the explanation given under (b) (the information matrix taken at a
 different IRLS step matters more when the weights $v_i = \mu_i(1-\mu_i)$
-change between iterations), but that explanation remains unverified.
+change between iterations); `validation.Rmd` (check E1) confirms the
+explanation by refitting `svyglm()` with a tight convergence criterion.
 
 **What (c) does not establish.** It checks the software, not the
 statistical method. Both computations rely on Taylor linearisation, which
@@ -1432,8 +1439,8 @@ sample (sexual orientation, living alone) are made against M1 refitted on
 exactly the same respondents, so that a change reflects the added variable,
 not the different sample.
 
-* *All 19 module states*: adds the five states with a blank questionnaire
-  version (EDA Section 15).
+* *All 19 module states*: adds the five states whose single-questionnaire
+  respondents have no module answers (EDA Section 15).
 * *Without Georgia*: half of Georgia's sleep data are missing (EDA Section 8).
 * *Without Guam and Puerto Rico*: the territories had unusual FMD and
   loneliness levels (EDA Section 15).

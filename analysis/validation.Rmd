@@ -1,0 +1,1734 @@
+---
+title: "BRFSS 2025 - Validation"
+subtitle: "Data, sample, survey design and estimator checks for the loneliness / FMD analysis"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 6.5
+    fig_height: 3.5
+geometry: margin=1in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "85%")
+library(haven)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(survey)
+library(here)
+library(knitr)
+library(forcats)
+library(splines)
+library(xml2)
+library(kableExtra)
+options(knitr.kable.NA = "", survey.lonely.psu = "adjust")
+VAL <- list()        # every result that the summary table and the export use
+check <- function(id, area, what, pass, detail) {
+  VAL$checks[[id]] <<- tibble(id = id, area = area, check = what,
+                              result = ifelse(pass, "pass", "FAIL"), detail = detail)
+  invisible(pass)
+}
+```
+
+**Purpose.** This document checks the analysis behind `analysis/model.Rmd`
+and `report/full_report.Rmd` in one place. It asks four questions:
+
+1. *Data.* Is the file the one we think it is, and are all variables coded
+   as the official codebook defines them?
+2. *Sample and design.* Can the analysis population, the sample sizes, the
+   FMD case counts and the survey design be re-derived independently from
+   the raw file and the CDC documentation?
+3. *Estimator.* Does our own design-based code compute what it is meant to
+   compute, for **every** model and contrast that enters the report,
+   including the income and age interactions?
+4. *Synthetic data.* Does the code behave correctly in situations that the
+   real data never exercise (several respondents per PSU, single-PSU strata,
+   domain edges, aliased columns), and do its confidence intervals have the
+   intended coverage?
+5. *Reproducibility.* Are the results the same when recomputed in a new R
+   session and when the whole analysis is re-run without caches?
+
+Section 7 also recomputes, by independent routes, every reported APR, odds
+ratio and confidence interval, the weighted prevalences, the population
+attributable fractions, the multiple-imputation estimates and the weighted
+AUCs.
+
+**Three kinds of check.** *Implementation validation* asks whether the code
+computes the intended estimator (Sections 7--8). The *check of the
+linearisation approximation* (the jackknife in `model.Rmd`) asks whether
+the variance method is adequate. *Statistical sensitivity analyses*
+(`model.Rmd`) ask whether conclusions depend on analytic choices. This
+document is about the first kind and about the data; it does not repeat the
+other two.
+
+**Independence.** Wherever possible a quantity is recomputed here from the
+raw file with code written for this document, not with the functions of
+`EDA.Rmd` / `model.Rmd`. Where the project functions are used, it is to test
+them, and this is stated. Every check ends in a `check()` call that records
+pass or fail; Section 10 lists them all, and the document stops with an
+error if a check fails.
+
+# Existing validation in the repository
+
+Before adding checks, the existing ones were reviewed.
+
+| Where | Check | Covers | Assessment |
+|:--|:--|:--|:--|
+| `EDA.Rmd`, `clean` | `stopifnot` on 3 counts (rows; `_MENT14D` = 3; `ADDEPEV3` = 1) | 2 of 25 variables | Partial: no check of the other variables, codes or derived variables (Section 3) |
+| `EDA.Rmd`, `validate`, `validate-domain` | Domain means and SEs vs `svymean`/`svyby`, 3 small states and the full 14-state domain | Descriptive estimator `svy_mean_by` | Sufficient for the EDA estimates; reused, not repeated |
+| `model.Rmd`, check (a) | `svy_glm_fast` vs `svyglm`, 3 small jurisdictions, both links | Coefficients, SEs | Sufficient for a small design |
+| `model.Rmd`, check (b) | Same, full design, M1 Poisson | Coefficients, SEs | One model only |
+| `model.Rmd`, check (c1), (c2) | Full covariance; margins, differences, log ratios and SEs vs `svyglm(influence = TRUE)` + numerical gradient + `svyrecvar` | M1 and M1 + loneliness x support, both links | **Gap:** the loneliness x income and loneliness x age models, M0, M2, the sensitivity models and the joint additive tests are not covered (Section 7) |
+| `model.Rmd`, check (d) | Delete-a-group jackknife vs linearisation, 14 statistics | Linearisation approximation | Sufficient; not an implementation check |
+| `model.Rmd`, `sample` | `stopifnot(sum(dom) == 63612)` | One count | Uses the project's own coding; not independent (Section 5) |
+| `analysis/benchmark.R` | Same estimates by both routes, with timing | M1 Poisson | Timing, not validation |
+
+Nothing in the repository compared the variables with the codebook value by
+value, re-derived the sample or the case counts independently, audited the
+design variables, checked the weights against the CDC module tables, or
+tested the code on data with several respondents per PSU.
+
+# Data provenance and variable validation
+
+## The data file and the documentation used
+
+```{r provenance}
+xpt <- here("data", "LLCP2025.XPT")
+cbf <- here("data", "codebook25_llcp-v2-508.html")
+prov <- tibble(
+  file = c("LLCP2025.XPT", "codebook25_llcp-v2-508.html",
+           "Questionnaires 2025 Modules by State by Data Set & Weight (PDF)",
+           "Complex Sampling Weights and Preparing Module Data, 2025 (PDF)",
+           "Overview_2025-508.pdf"),
+  path = c(xpt, cbf,
+           here("data", "CDC - BRFSS - Questionnaires 2025 Modules by State by Data Set & Weight.pdf"),
+           here("data", "Complex-Sampling-Weights-and-Preparing-Module-Data-for-Analysis-2025-508.pdf"),
+           here("data", "Overview_2025-508.pdf"))) %>%
+  mutate(bytes = file.size(path),
+         sha256 = sapply(path, function(p) substr(digest::digest(file = p, algo = "sha256"), 1, 16)))
+kable(prov %>% select(file, bytes, `sha256 (first 16)` = sha256), format.args = list(big.mark = ","),
+      caption = "Files used as data and documentation")
+VAL$provenance <- prov
+```
+
+The analysis reads only `LLCP2025.XPT`, the 2025 combined landline and
+cell-phone public file. The reference for variable definitions is the
+codebook distributed with that file (version 2). Older documentation and the
+EDA's own descriptions are **not** used as references: every definition
+below is taken from the codebook or the CDC documents listed above.
+
+```{r read-raw}
+# Independent read of the raw file: only the variables the analysis uses
+vars_used <- c("MENTHLTH", "_MENT14D", "ADDEPEV3", "_AGE80", "SEXVAR", "MARITAL", "INCOME3",
+               "EMPLOY1", "_RACEGR3", "_EDUCAG", "SLEPTIM1", "EXERANY2", "PHYSHLTH",
+               "SDLONELY", "EMTSUPRT", "NUMADULT", "HHADULT", "SOMALE", "SOFEMALE",
+               "_STATE", "_STSTR", "_PSU", "_LLCPWT", "DISPCODE", "QSTVER")
+rawv <- read_xpt(xpt, col_select = all_of(vars_used)) %>% mutate(across(everything(), as.numeric))
+n_cols_file <- ncol(read_xpt(xpt, n_max = 1))
+check("D1", "Data", "File dimensions", nrow(rawv) == 356158 && n_cols_file == 283,
+      sprintf("%s rows, %d columns", format(nrow(rawv), big.mark = ","), n_cols_file))
+```
+
+## Parsing the official codebook
+
+The codebook is an HTML file with one table per variable: a header (label,
+section, question text, SAS variable name) followed by one row per value or
+value range with its label and unweighted frequency in the public file.
+A table that continues on a new page repeats the header; its rows are
+appended to the same variable.
+
+```{r codebook}
+doc  <- read_html(cbf)
+tabs <- xml_find_all(doc, "//table")
+txt  <- function(n) gsub("\\s+", " ", trimws(xml_text(n)))
+cb <- list(); last <- NULL
+for (t in tabs) {
+  rows <- xml_find_all(t, ".//tr")
+  head <- sub("^[^L]*Label:", "Label:", txt(rows[[1]]))     # drop invisible leading characters
+  if (grepl("SAS Variable Name:", head)) {
+    v <- sub("Question$", "", sub(".*SAS Variable Name: *([^ ]+).*", "\\1", head))
+    # a table continued on the next page repeats the header: append, do not reset
+    if (!v %in% names(cb))
+      cb[[v]] <- list(label = trimws(sub("^Label: *(.*?) *Section Name:.*", "\\1", head)),
+                      header = head, values = NULL)
+    last <- v; body <- rows[-1]
+  } else body <- rows
+  vals <- lapply(body, function(r) {
+    cs <- txt(xml_find_all(r, ".//td"))
+    if (length(cs) >= 3 && cs[1] != "Value" && grepl("^[0-9,]+$", cs[3])) cs[1:3] else NULL })
+  vals <- do.call(rbind, vals[!sapply(vals, is.null)])
+  if (!is.null(last) && !is.null(vals))
+    cb[[last]]$values <- rbind(cb[[last]]$values,
+                               data.frame(value = vals[, 1], label = vals[, 2],
+                                          freq = as.numeric(gsub(",", "", vals[, 3]))))
+}
+stopifnot(all(vars_used %in% names(cb)))
+length(cb)
+```
+
+## Raw frequencies against the codebook
+
+For every variable the analysis uses, every value or value range listed in
+the codebook is counted in the raw file and compared with the codebook
+frequency. A value in the file that no codebook row covers is reported too.
+
+```{r freq-check}
+in_spec <- function(x, spec) {
+  if (spec == "BLANK") return(is.na(x))
+  if (spec == "HIDDEN") return(!is.na(x))
+  if (grepl(" - ", spec)) { r <- as.numeric(strsplit(spec, " - ")[[1]]); return(!is.na(x) & x >= r[1] & x <= r[2]) }
+  !is.na(x) & x == as.numeric(spec)
+}
+freq_cmp <- bind_rows(lapply(vars_used, function(v) {
+  x <- rawv[[v]]; tb <- cb[[v]]$values
+  covered <- Reduce(`|`, lapply(tb$value, function(s) in_spec(x, s)))
+  tibble(variable = v, codes = nrow(tb),
+         matching = sum(sapply(seq_len(nrow(tb)), function(k) sum(in_spec(x, tb$value[k])) == tb$freq[k])),
+         uncovered_records = sum(!covered))
+}))
+kable(freq_cmp, caption = "Codebook rows whose frequency is reproduced exactly by the raw file")
+check("D2", "Data", "Raw frequencies equal codebook frequencies, every code of every variable",
+      all(freq_cmp$matching == freq_cmp$codes) && all(freq_cmp$uncovered_records == 0),
+      sprintf("%d variables, %d codebook rows, %d mismatches, %d uncovered records",
+              nrow(freq_cmp), sum(freq_cmp$codes), sum(freq_cmp$codes - freq_cmp$matching),
+              sum(freq_cmp$uncovered_records)))
+```
+
+## Variable validation table
+
+The table lists, for each variable, its role, the codebook definition of
+its valid values and special codes, and how the analysis code (`EDA.Rmd`,
+chunk `clean`) treats them. "Valid kept" is what `keep_valid()` retains; all
+other codes become missing. The last column is checked in the next chunk by
+applying the analysis rule to the raw codes and comparing with the
+codebook's classification.
+
+```{r var-table}
+spec <- tribble(
+  ~variable,  ~role,                                   ~valid_codebook,               ~special_codebook,                 ~analysis_rule,
+  "_MENT14D", "Outcome (FMD = 3)",                     "1, 2, 3",                     "9 = DK/refused/missing",          "1-3 kept",
+  "MENTHLTH", "Outcome check (Section 4)",             "1-30 days; 88 = none",        "77 DK, 99 refused, BLANK",        "88 -> 0; 0-30 kept",
+  "SDLONELY", "Exposure",                              "1-5 (always ... never)",      "7 DK, 9 refused, BLANK",          "1-5 kept",
+  "EMTSUPRT", "Exposure",                              "1-5 (always ... never)",      "7 DK, 9 refused, BLANK",          "1-5 kept",
+  "_AGE80",   "Covariate M1 (age groups; spline)",     "18-99 (80-99 = 80 or older)", "none",                            "18-80 kept",
+  "SEXVAR",   "Covariate M1",                          "1, 2",                        "none",                            "1-2 kept",
+  "_RACEGR3", "Covariate M1",                          "1-5",                         "9 DK/refused, BLANK",             "1-5 kept",
+  "_EDUCAG",  "Covariate M1",                          "1-4",                         "9 DK/missing",                    "1-4 kept",
+  "INCOME3",  "Covariate M1 (missing = own level)",    "1-11",                        "77 DK, 99 refused, BLANK",        "1-11 kept; else 'Missing'",
+  "EMPLOY1",  "Covariate M1",                          "1-8",                         "9 refused, BLANK",                "1-8 kept",
+  "MARITAL",  "Covariate M1",                          "1-6",                         "9 refused, BLANK",                "1-6 kept",
+  "_STATE",   "Covariate M1 (fixed effects); population", "FIPS codes",              "none",                            "unchanged",
+  "ADDEPEV3", "Mediator M2",                           "1, 2",                        "7 DK, 9 refused, BLANK",          "1-2 kept",
+  "PHYSHLTH", "Mediator M2",                           "1-30 days; 88 = none",        "77 DK, 99 refused, BLANK",        "88 -> 0; 0-30 kept",
+  "SLEPTIM1", "Mediator M2",                           "1-24 hours",                  "77 DK, 99 refused, BLANK",        "1-24 kept",
+  "EXERANY2", "Mediator M2",                           "1, 2",                        "7 DK, 9 refused, BLANK",          "1-2 kept",
+  "NUMADULT", "Sensitivity (living alone), landline",  "1-5; 6-99 = 6 or more",       "BLANK (cell phone)",              "1-99 kept; capped at 6",
+  "HHADULT",  "Sensitivity (living alone), cell phone", "1-76",                       "77 DK, 99 refused, BLANK",        "1-76 kept; capped at 6",
+  "SOMALE",   "Sensitivity (orientation), SEXVAR = 1", "1-4",                         "7 DK, 9 refused, BLANK",          "1-4 kept",
+  "SOFEMALE", "Sensitivity (orientation), SEXVAR = 2", "1-4",                         "7 DK, 9 refused, BLANK",          "1-4 kept",
+  "QSTVER",   "Population (module fielding); phone mode", "10-13 landline, 20-23 cell", "none",                          "unchanged",
+  "DISPCODE", "Description of break-offs",             "1100, 1200",                  "none",                            "unchanged",
+  "_STSTR",   "Design: strata",                        "hidden",                      "none",                            "unchanged",
+  "_PSU",     "Design: PSU",                           "hidden",                      "none",                            "unchanged",
+  "_LLCPWT",  "Design: final weight",                  "hidden",                      "none",                            "unchanged")
+
+# The analysis rule, applied to raw codes (mirrors keep_valid()/clean_days())
+rule <- list(`_MENT14D` = 1:3, MENTHLTH = c(1:30, 88), SDLONELY = 1:5, EMTSUPRT = 1:5,
+             `_AGE80` = 18:80, SEXVAR = 1:2, `_RACEGR3` = 1:5, `_EDUCAG` = 1:4, INCOME3 = 1:11,
+             EMPLOY1 = 1:8, MARITAL = 1:6, ADDEPEV3 = 1:2, PHYSHLTH = c(1:30, 88),
+             SLEPTIM1 = 1:24, EXERANY2 = 1:2, NUMADULT = 1:99, HHADULT = 1:76,
+             SOMALE = 1:4, SOFEMALE = 1:4)
+# Codebook classification: a code is "special" if its label says don't know,
+# refused, missing, or not asked
+special_lab <- "(?i)don.t know|refused|missing|not asked|not sure"
+rule_cmp <- bind_rows(lapply(names(rule), function(v) {
+  tb <- cb[[v]]$values %>% filter(value != "BLANK")
+  valid_cb <- unlist(lapply(tb$value[!grepl(special_lab, tb$label, perl = TRUE)], function(s)
+    if (grepl(" - ", s)) { r <- as.numeric(strsplit(s, " - ")[[1]]); r[1]:r[2] } else as.numeric(s)))
+  obs <- sort(unique(rawv[[v]][!is.na(rawv[[v]])]))
+  # compare on the codes that actually occur in the file
+  tibble(variable = v,
+         valid_dropped = paste(setdiff(intersect(obs, valid_cb), rule[[v]]), collapse = ","),
+         special_kept  = paste(setdiff(intersect(obs, rule[[v]]), valid_cb), collapse = ","))
+}))
+vt <- spec %>% left_join(cb_lab <- tibble(variable = names(cb), label = sapply(cb, `[[`, "label")),
+                         by = "variable") %>%
+  left_join(freq_cmp %>% transmute(variable, freq_ok = sprintf("%d/%d", matching, codes)), by = "variable") %>%
+  left_join(rule_cmp, by = "variable") %>%
+  mutate(rule_ok = ifelse(is.na(valid_dropped), "n/a",
+                          ifelse(valid_dropped == "" & special_kept == "", "yes", "NO")))
+VAL$variable_table <- vt
+kable(vt %>% transmute(Variable = variable, `Codebook label` = label, Role = role),
+      format = "latex", booktabs = TRUE, longtable = TRUE, label = "var-role",
+      caption = "Variables used and their role") %>%
+  kable_styling(font_size = 8, latex_options = "repeat_header") %>%
+  column_spec(1, width = "2.1cm") %>% column_spec(2, width = "6.3cm") %>% column_spec(3, width = "5.6cm")
+kable(vt %>% transmute(Variable = variable, `Valid (codebook)` = valid_codebook,
+                       `Special codes (codebook)` = special_codebook, `Analysis rule` = analysis_rule,
+                       `Freq. match` = freq_ok, `Rule = codebook` = rule_ok),
+      format = "latex", booktabs = TRUE, longtable = TRUE, label = "var-codes",
+      caption = "Valid values, special codes and their handling") %>%
+  kable_styling(font_size = 8, latex_options = "repeat_header") %>%
+  column_spec(1, width = "2.1cm") %>% column_spec(2, width = "3.6cm") %>% column_spec(3, width = "3.4cm") %>%
+  column_spec(4, width = "3.2cm") %>% column_spec(5:6, width = "1.1cm")
+check("D3", "Data", "Analysis keeps exactly the codebook's valid codes (19 recoded variables)",
+      all(vt$rule_ok %in% c("yes", "n/a")),
+      sprintf("valid codes dropped: %s; special codes kept: %s",
+              ifelse(all(rule_cmp$valid_dropped == ""), "none", "SEE TABLE"),
+              ifelse(all(rule_cmp$special_kept == ""), "none", "SEE TABLE")))
+```
+
+Two codebook details matter for the coding:
+
+* `_AGE80` is documented as 18--99 with "80--99 = 80 or older", while the
+  analysis keeps 18--80. In the file the maximum is
+  `r max(rawv[["_AGE80"]])`, so no respondent is lost; the check above
+  confirms this.
+* For `NUMADULT` the codebook codes 6--99 as "6 or more", with no
+  don't-know or refused codes; keeping 1--99 and capping at 6 is therefore
+  correct. `HHADULT` (cell phone) has 77/99 as don't know/refused, which the
+  analysis drops.
+
+## Derived variables
+
+The analysis variables are built from the raw codes in `EDA.Rmd` (chunk
+`recode`). They are rebuilt here from the raw file with independent code,
+using the codebook's value labels, and compared record by record.
+
+```{r project-data, include=FALSE}
+# Run the project's own data preparation (EDA.Rmd chunks) to obtain `eda`
+eda_lines <- readLines(here("analysis", "EDA.Rmd"))
+mod_lines <- readLines(here("analysis", "model.Rmd"))
+chunk_code <- function(L, labels) {
+  st <- grep("^```\\{r", L); en <- grep("^```\\s*$", L)
+  unlist(lapply(labels, function(lab) {
+    s <- st[grepl(paste0("^```\\{r[ ,]*", lab, "[ ,}]"), L[st])]; stopifnot(length(s) == 1)
+    e <- min(en[en > s]); L[(s + 1):(e - 1)] }))
+}
+run <- function(code) eval(parse(text = code), envir = globalenv())
+run(chunk_code(eda_lines, c("read", "select", "clean", "sdoh-reason", "sdoh-states", "recode", "svy-fast")))
+run(chunk_code(mod_lines, c("sample", "glm-fast")))
+```
+
+```{r derived}
+x <- rawv
+indep <- tibble(
+  fmd        = ifelse(x$`_MENT14D` %in% 1:3, as.integer(x$`_MENT14D` == 3), NA),
+  lonely3    = ifelse(x$SDLONELY %in% 1:5,
+                      c("Always/Usually", "Always/Usually", "Sometimes", "Rarely/Never", "Rarely/Never")[x$SDLONELY], NA),
+  support3   = ifelse(x$EMTSUPRT %in% 1:5,
+                      c("Always/Usually", "Always/Usually", "Sometimes", "Rarely/Never", "Rarely/Never")[x$EMTSUPRT], NA),
+  age_group  = as.character(cut(x$`_AGE80`, c(17, 29, 39, 49, 59, 69, 99),
+                                labels = c("18-29", "30-39", "40-49", "50-59", "60-69", "70+"))),
+  age3       = as.character(cut(x$`_AGE80`, c(17, 39, 64, 99), labels = c("18-39", "40-64", "65+"))),
+  sex        = c("Male", "Female")[x$SEXVAR],
+  race       = ifelse(x$`_RACEGR3` %in% 1:5,
+                      c("White NH", "Black NH", "Other NH", "Multiracial NH", "Hispanic")[x$`_RACEGR3`], NA),
+  education  = ifelse(x$`_EDUCAG` %in% 1:4,
+                      c("< High school", "High school", "Some college", "College graduate")[x$`_EDUCAG`], NA),
+  income     = ifelse(x$INCOME3 %in% 1:11,
+                      c("<$10k", "$10-15k", "$15-20k", "$20-25k", "$25-35k", "$35-50k", "$50-75k",
+                        "$75-100k", "$100-150k", "$150-200k", "$200k+")[x$INCOME3], "Missing"),
+  income4    = ifelse(x$INCOME3 %in% 1:4, "<$25k", ifelse(x$INCOME3 %in% 5:6, "$25-50k",
+               ifelse(x$INCOME3 %in% 7:8, "$50-100k", ifelse(x$INCOME3 %in% 9:11, "$100k+", "Missing")))),
+  employment = ifelse(x$EMPLOY1 %in% 1:8,
+                      c("Employed", "Self-employed", "Unemployed >=1yr", "Unemployed <1yr", "Homemaker",
+                        "Student", "Retired", "Unable to work")[x$EMPLOY1], NA),
+  marital    = ifelse(x$MARITAL %in% 1:6,
+                      c("Married", "Divorced", "Widowed", "Separated", "Never married",
+                        "Unmarried couple")[x$MARITAL], NA),
+  depression = ifelse(x$ADDEPEV3 %in% 1:2, c("Yes", "No")[x$ADDEPEV3], NA),
+  phys_group = ifelse(x$PHYSHLTH == 88, "0 days", ifelse(x$PHYSHLTH %in% 1:13, "1-13 days",
+               ifelse(x$PHYSHLTH %in% 14:30, "14-30 days", NA))),
+  sleep_group = ifelse(x$SLEPTIM1 %in% 1:5, "<=5 h", ifelse(x$SLEPTIM1 == 6, "6 h",
+                ifelse(x$SLEPTIM1 %in% 7:8, "7-8 h", ifelse(x$SLEPTIM1 == 9, "9 h",
+                ifelse(x$SLEPTIM1 %in% 10:24, ">=10 h", NA))))),
+  exercise   = ifelse(x$EXERANY2 %in% 1:2, c("Yes", "No")[x$EXERANY2], NA),
+  # adults in household: NUMADULT is landline only (QSTVER 10-13), HHADULT cell only (20-23)
+  live_alone = {
+    n_ad <- ifelse(x$QSTVER %in% 10:13, ifelse(x$NUMADULT %in% 1:99, x$NUMADULT, NA),
+                   ifelse(x$HHADULT %in% 1:76, x$HHADULT, NA))
+    ifelse(is.na(n_ad), NA, ifelse(n_ad == 1, "Alone", "With other adults")) },
+  sex_orient = {
+    so <- ifelse(x$SEXVAR == 1, x$SOMALE, x$SOFEMALE)
+    ifelse(so %in% 1:4, c("Gay/lesbian", "Straight", "Bisexual", "Something else")[so], NA) })
+cmp_var <- function(v) {
+  a <- as.character(eda[[v]]); b <- indep[[v]]
+  tibble(variable = v, records = length(a), agree = sum((is.na(a) & is.na(b)) | (!is.na(a) & !is.na(b) & a == b)),
+         missing = sum(is.na(b)))
+}
+der <- bind_rows(lapply(names(indep), cmp_var))
+kable(der, format.args = list(big.mark = ","),
+      caption = "Derived variables: project coding vs independent coding from raw codes, all 356,158 records")
+check("D4", "Data", "Derived variables agree record by record with an independent recoding",
+      all(der$agree == der$records), sprintf("%d derived variables, %s disagreements",
+                                             nrow(der), format(sum(der$records - der$agree), big.mark = ",")))
+```
+
+The independent coding uses only the codebook value labels: for example
+`_RACEGR3` 1--5 are "White only, Non-Hispanic", "Black only,
+Non-Hispanic", "Other race only, Non-Hispanic", "Multiracial,
+Non-Hispanic" and "Hispanic"; `EMPLOY1` 3 and 4 are "out of work for 1 year
+or more" and "for less than 1 year"; `SOMALE` is asked when `SEXVAR` = 1 and
+`SOFEMALE` when `SEXVAR` = 2 (codebook notes). Age groups use right-closed
+breaks on whole years, which is equivalent to the project's left-closed
+breaks because `_AGE80` is an integer.
+
+# The outcome: frequent mental distress
+
+The codebook defines `_MENT14D` as "3 level not good mental health status:
+0 days, 1-13 days, 14-30 days", computed from `MENTHLTH`, the number of days
+in the past 30 on which mental health "which includes stress, depression,
+and problems with emotions" was not good (88 = none; 77, 99 = don't know,
+refused). FMD is `_MENT14D` = 3. It is re-derived here directly from
+`MENTHLTH`.
+
+```{r fmd}
+mdays <- ifelse(rawv$MENTHLTH == 88, 0, ifelse(rawv$MENTHLTH %in% 1:30, rawv$MENTHLTH, NA))
+fmd_from_days <- ifelse(is.na(mdays), NA, as.integer(mdays >= 14))
+fmd_tab <- table(`from MENTHLTH` = addNA(fmd_from_days), `_MENT14D` = addNA(rawv$`_MENT14D`))
+kable(as.data.frame.matrix(fmd_tab), caption = "FMD from MENTHLTH (rows: 0, 1, NA) by _MENT14D (columns)")
+agree_fmd <- sum((is.na(fmd_from_days) & !(rawv$`_MENT14D` %in% 1:3)) |
+                 (!is.na(fmd_from_days) & fmd_from_days == as.integer(rawv$`_MENT14D` == 3) &
+                    rawv$`_MENT14D` %in% 1:3))
+# category boundaries of _MENT14D
+bounds <- rawv %>% mutate(d = mdays) %>% filter(`_MENT14D` %in% 1:3) %>%
+  group_by(`_MENT14D`) %>% summarise(min_days = min(d), max_days = max(d), n = n())
+kable(bounds, caption = "Range of MENTHLTH days within each _MENT14D category")
+check("O1", "Outcome", "FMD from MENTHLTH (14-30 days) equals _MENT14D = 3, record by record",
+      agree_fmd == nrow(rawv) && identical(bounds$min_days, c(0, 1, 14)) && identical(bounds$max_days, c(0, 13, 30)),
+      sprintf("%s of %s records agree; FMD cases in file: %s (codebook 50,212)",
+              format(agree_fmd, big.mark = ","), format(nrow(rawv), big.mark = ","),
+              format(sum(fmd_from_days, na.rm = TRUE), big.mark = ",")))
+check("O2", "Outcome", "Project variable fmd equals the independent derivation",
+      identical(eda$fmd, as.integer(fmd_from_days)), "identical() on all records")
+```
+
+# Jurisdictions, questionnaire versions and the analysis population
+
+## Jurisdictions in the file
+
+The 2025 Overview states that California and the Virgin Islands did not
+collect data and that Mississippi and Nevada did not meet the minimum
+requirements, leaving 49 states minus those three, the District of
+Columbia, Guam and Puerto Rico.
+
+```{r states}
+st_codes <- sort(unique(rawv$`_STATE`))
+check("P1", "Population", "Jurisdictions in the file match the Overview",
+      length(st_codes) == 50 && !any(c(6, 28, 32, 78) %in% st_codes) && all(c(11, 66, 72) %in% st_codes),
+      sprintf("%d jurisdictions; CA (6), MS (28), NV (32), VI (78) absent; DC, Guam, PR present",
+              length(st_codes)))
+```
+
+## Questionnaire versions
+
+The codebook defines `QSTVER` as: 10 landline single questionnaire, 11--13
+landline multiple-questionnaire versions 1--3, 20 cell-phone single
+questionnaire, 21--23 cell-phone versions 1--3. So `QSTVER %% 10` = 0
+means the **single questionnaire**, not a fourth version. The EDA calls
+this "version 0"; the meaning is the same, but the label is clarified here.
+
+## Where the module was fielded, from the data
+
+A state x questionnaire cell is counted as fielding the module if at least
+one respondent in it has a non-blank `SDLONELY` (any code, including don't
+know or refused).
+
+```{r fielding}
+names_fips <- c(`10` = "Delaware", `13` = "Georgia", `15` = "Hawaii", `19` = "Iowa", `20` = "Kansas",
+                `23` = "Maine", `24` = "Maryland", `25` = "Massachusetts", `29` = "Missouri",
+                `31` = "Nebraska", `35` = "New Mexico", `38` = "North Dakota", `39` = "Ohio",
+                `42` = "Pennsylvania", `47` = "Tennessee", `49` = "Utah", `54` = "West Virginia",
+                `55` = "Wisconsin", `56` = "Wyoming", `66` = "Guam", `72` = "Puerto Rico")
+cell <- rawv %>% mutate(qst = QSTVER %% 10) %>%
+  group_by(state = `_STATE`, qst) %>%
+  summarise(n = n(), answered = sum(!is.na(SDLONELY)), .groups = "drop")
+by_state <- cell %>% group_by(state) %>%
+  summarise(any = any(answered > 0), all = all(answered > 0),
+            blank_cells = paste(qst[answered == 0], collapse = ","),
+            n_blank = sum(n[answered == 0]), .groups = "drop") %>%
+  filter(any | state %in% c(24, 39)) %>%
+  mutate(name = names_fips[as.character(state)])
+kable(cell %>% filter(state %in% by_state$state) %>%
+        mutate(name = names_fips[as.character(state)], qst = paste0("q", qst)) %>%
+        select(name, qst, n, answered) %>%
+        pivot_wider(names_from = qst, values_from = c(n, answered)),
+      caption = "Respondents (n) and non-blank SDLONELY (answered) by questionnaire (q0 = single, q1-q3 = versions)")
+pop14 <- by_state$state[by_state$all]
+pop5  <- by_state$state[by_state$any & !by_state$all]
+```
+
+## The CDC module tables
+
+The CDC table "Modules by State by Data Set & Weight" lists, for each state,
+the data set and weight with which each optional module is to be analysed.
+Its text is parsed here, and the states listing "Social Determinants" under
+the combined file `LLCP2025` / `_LLCPWT` are compared with the data.
+
+```{r cdc-modules}
+mt <- unlist(strsplit(pdftools::pdf_text(prov$path[3]), "\n"))
+mt <- mt[!grepl("^\\s*$", mt)]
+# A row block starts with a state name in the first column or with a data-set entry
+st_line <- grepl("^ {5,12}[A-Z][a-z]", mt) & !grepl("State +Description|Behavioral|Per a court|CDC", mt)
+ds_line <- grepl("LLCP2025|LLCP25V[123]", mt)
+blocks <- list(); cur_state <- NA; cur <- NULL
+for (i in seq_along(mt)) {
+  if (st_line[i]) cur_state <- sub("\\s{2,}.*", "", trimws(mt[i]))
+  if (ds_line[i]) { if (!is.null(cur)) blocks[[length(blocks) + 1]] <- cur
+    cur <- list(state = cur_state, dataset = regmatches(mt[i], regexpr("LLCP2025|LLCP25V[123]", mt[i])),
+                weight = regmatches(mt[i], regexpr("_LLCPWT|_LCPWTV[123]", mt[i])), text = mt[i])
+  } else if (!is.null(cur)) cur$text <- paste(cur$text, mt[i])
+}
+blocks[[length(blocks) + 1]] <- cur
+# Remove the words of the description column, which are interleaved with the
+# module list, before searching for the module name
+mods <- bind_rows(lapply(blocks, as_tibble)) %>%
+  mutate(clean = gsub("Combined Land|Line and Cell|Phone data,?|version [123]|LLCP2025|LLCP25V[123]|_LLCPWT|_LCPWTV[123]",
+                      " ", text),
+         sdoh = grepl("Social Determinants", gsub("\\s+", " ", clean)))
+cdc_sdoh <- mods %>% filter(sdoh) %>% select(state, dataset, weight)
+kable(cdc_sdoh, caption = "CDC: data set and weight for the Social Determinants module, by state")
+cdc_llcp <- sort(cdc_sdoh$state[cdc_sdoh$dataset == "LLCP2025"])
+data_any <- sort(names_fips[as.character(by_state$state[by_state$any])])
+check("P2", "Population", "States with module answers in LLCP2025 = states CDC lists under LLCP2025",
+      identical(unname(cdc_llcp), unname(data_any)),
+      sprintf("%d states in both; CDC weight for all of them: %s", length(cdc_llcp),
+              paste(unique(cdc_sdoh$weight[cdc_sdoh$dataset == "LLCP2025"]), collapse = ", ")))
+check("P3", "Population", "Maryland and Ohio: module only in version files, absent from LLCP2025",
+      all(cdc_sdoh$dataset[cdc_sdoh$state %in% c("Maryland", "Ohio")] != "LLCP2025") &&
+        all(cell$answered[cell$state %in% c(24, 39)] == 0),
+      paste(apply(cdc_sdoh %>% filter(state %in% c("Maryland", "Ohio")), 1,
+                  function(r) paste(r[1], r[2], r[3])), collapse = "; "))
+check("P4", "Population", "Main population: 14 jurisdictions in which every questionnaire cell has answers",
+      length(pop14) == 14 && setequal(pop14, sdoh_states) && length(pop5) == 5,
+      sprintf("14: %s. Five with a blank single-questionnaire cell: %s",
+              paste(names_fips[as.character(pop14)], collapse = ", "),
+              paste(sprintf("%s (q%s, n = %d)", names_fips[as.character(pop5)],
+                            by_state$blank_cells[by_state$state %in% pop5],
+                            by_state$n_blank[by_state$state %in% pop5]), collapse = ", ")))
+```
+
+**Population definition, as verified.** The module was fielded, according
+to both the data and the CDC table, in 19 jurisdictions of the combined
+file, all to be analysed with `_LLCPWT`. Maryland and Ohio fielded it only
+on split-questionnaire versions whose data are distributed in separate
+version files (`LLCP25V1`--`V3` with `_LCPWTV1`--`V3`); they are not in the
+analysed file and are correctly absent. In five of the 19 (see check P4)
+the **single-questionnaire** cell (`QSTVER` 10 or 20) has no module answers
+although CDC lists the module for the combined file. The main analysis
+population is the other 14 jurisdictions, in which every questionnaire cell
+has answers. The CDC weight for the module in all of them is the final
+weight `_LLCPWT`, which is what the analysis uses.
+
+# The analysis sample, re-derived
+
+The sample is rebuilt from the raw codes with the independent coding of
+Section 3, and the respondent and FMD case counts at each step are compared
+with those stored by `model.Rmd` (`model_results.rds`).
+
+```{r sample-rederive}
+r <- readRDS(here("analysis", "results", "model_results.rds"))
+in14   <- rawv$`_STATE` %in% pop14
+ans    <- rawv$SDLONELY %in% 1:5 & rawv$EMTSUPRT %in% 1:5
+has_y  <- !is.na(indep$fmd)
+cov_ok <- with(indep, !is.na(age_group) & !is.na(sex) & !is.na(race) & !is.na(education) &
+                 !is.na(employment) & !is.na(marital))          # income: "Missing" is a level
+med_ok <- with(indep, !is.na(depression) & !is.na(phys_group) & !is.na(sleep_group) & !is.na(exercise))
+steps_ind <- list(in14, in14 & ans, in14 & ans & has_y, in14 & ans & has_y & cov_ok,
+                  in14 & ans & has_y & cov_ok & med_ok)
+ss <- tibble(step = r$sample_steps$step,
+             n_indep = sapply(steps_ind, sum),
+             fmd_indep = sapply(steps_ind, function(s) sum(indep$fmd[s], na.rm = TRUE)),
+             n_stored = r$sample_steps$n, fmd_stored = r$sample_steps$fmd_events)
+kable(ss, format.args = list(big.mark = ","), caption = "Sample formation: independent vs stored")
+check("S1", "Sample", "Main sample and M2 sample: n and FMD cases at every step",
+      all(ss$n_indep == ss$n_stored) && all(ss$fmd_indep == ss$fmd_stored),
+      sprintf("main sample %s (%s cases); M2 sample %s (%s cases)",
+              format(ss$n_indep[4], big.mark = ","), format(ss$fmd_indep[4], big.mark = ","),
+              format(ss$n_indep[5], big.mark = ","), format(ss$fmd_indep[5], big.mark = ",")))
+
+# Sensitivity-analysis samples
+base <- ans & has_y & cov_ok
+in19 <- rawv$`_STATE` %in% c(pop14, pop5)
+pa_cell <- rawv$`_STATE` == 42 & rawv$QSTVER >= 20
+so_ok <- !is.na(indep$sex_orient)
+sens_ind <- c(`All 19 states` = sum(in19 & base),
+              `Without Georgia` = sum(in14 & base & rawv$`_STATE` != 13),
+              `Without Guam, Puerto Rico` = sum(in14 & base & !rawv$`_STATE` %in% c(66, 72)),
+              `M1, without PA cell` = sum(in14 & base & !pa_cell & !is.na(indep$live_alone)),
+              `M1, HI + WI` = sum(in14 & base & rawv$`_STATE` %in% c(15, 55) & so_ok))
+sens_cmp <- tibble(analysis = names(sens_ind), n_indep = unname(sens_ind),
+                   n_stored = r$sens_wide$n[match(names(sens_ind), r$sens_wide$analysis)])
+kable(sens_cmp, format.args = list(big.mark = ","), caption = "Sensitivity-analysis samples")
+check("S2", "Sample", "Sensitivity-analysis sample sizes", all(sens_cmp$n_indep == sens_cmp$n_stored),
+      paste(sprintf("%s %s", sens_cmp$analysis, format(sens_cmp$n_indep, big.mark = ",")), collapse = "; "))
+check("S3", "Sample", "Project domain indicators equal the independent ones",
+      identical(as.vector(cc_main), as.vector(steps_ind[[4]])) && identical(as.vector(cc_med), as.vector(steps_ind[[5]])) &&
+        identical(as.vector(dom), as.vector(steps_ind[[2]])),
+      "cc_main, cc_med and the analysis domain, record by record")
+```
+
+# Survey design audit
+
+The CDC guide *Complex Sampling Weights and Preparing Module Data for
+Analysis* (2025) specifies `_LLCPWT` as weight, `_STSTR` as strata and
+`_PSU` as clusters for the combined file, and in its R example sets
+`options(survey.lonely.psu = "adjust")`. The codebook states that `_PSU`
+"should be unique for a state for a year".
+
+```{r design-audit}
+dd <- rawv %>% transmute(state = `_STATE`, strata = `_STSTR`, psu = `_PSU`, w = `_LLCPWT`)
+psu_per_resp <- dd %>% count(state, psu) %>% pull(n)
+strata_states <- dd %>% distinct(strata, state) %>% count(strata) %>% pull(n)
+nh <- dd %>% distinct(strata, psu) %>% count(strata)
+nh14 <- dd %>% filter(state %in% pop14) %>% distinct(strata, psu) %>% count(strata)
+w_dom <- dd$w[steps_ind[[4]]]
+audit <- tibble(
+  item = c("Weights: missing / non-positive", "Weights: range", "_PSU unique within state",
+           "Respondents per PSU", "Strata nested in states", "Strata (file / 14 jurisdictions)",
+           "Single-PSU strata (file / 14 jurisdictions)", "Kish design effect, main sample",
+           "Analysis weight", "Variance method", "Single-PSU strata"),
+  value = c(sprintf("%d / %d", sum(is.na(dd$w)), sum(dd$w <= 0, na.rm = TRUE)),
+            sprintf("%.2f to %s", min(dd$w), format(round(max(dd$w)), big.mark = ",")),
+            ifelse(all(psu_per_resp == 1), "yes", "no"),
+            sprintf("%d (all)", max(psu_per_resp)),
+            ifelse(all(strata_states == 1), "yes: every stratum in one state", "no"),
+            sprintf("%s / %d", format(nrow(nh), big.mark = ","), nrow(nh14)),
+            sprintf("%d / %d", sum(nh$n == 1), sum(nh14$n == 1)),
+            sprintf("%.2f", length(w_dom) * sum(w_dom^2) / sum(w_dom)^2),
+            "_LLCPWT (CDC table, all 19 module states)",
+            "Taylor linearisation, with-replacement PSUs, domain of the full design",
+            "centred at the grand mean (= survey.lonely.psu \"adjust\", as CDC's example)"))
+kable(audit, caption = "Survey design audit")
+VAL$audit <- audit
+check("G1", "Design", "Weights present and positive; PSUs unique within state; strata nested in states",
+      !any(is.na(dd$w)) && all(dd$w > 0) && all(psu_per_resp == 1) && all(strata_states == 1),
+      sprintf("%s strata, %d single-PSU strata in the file", format(nrow(nh), big.mark = ","), sum(nh$n == 1)))
+check("G2", "Design", "Project design object uses _LLCPWT, _STSTR, _PSU of the full file",
+      identical(as.numeric(des$w), dd$w) && nrow(des$data) == nrow(rawv) &&
+        des$P == nrow(distinct(dd, strata, psu)) && nlevels(des$str_f) == nrow(nh),
+      sprintf("weights identical; %s PSUs and %s strata, all 356,158 records",
+              format(des$P, big.mark = ","), format(nlevels(des$str_f), big.mark = ",")))
+```
+
+Because every respondent is its own PSU, the real data never test the part
+of the variance code that sums influence values **within** a PSU. Section 9
+tests it on synthetic data with several respondents per PSU.
+
+# Estimator validation on the real data
+
+The project estimator (`svy_glm_fast`, `svy_margins`, `margin_contrasts`,
+`lin_cov`, as extracted from `EDA.Rmd` and `model.Rmd`) is compared with the
+`survey` package and with an independent computation of the margins. This
+extends checks (a)--(c) of `model.Rmd` to every model in the report.
+
+## All regression models
+
+```{r models-setup}
+f_m1 <- as.formula(paste("fmd ~ lonely_m + support_m +", paste(covars, collapse = " + ")))
+f_m0 <- fmd ~ lonely_m + support_m
+f_m2 <- update(f_m1, paste(". ~ . +", paste(mediators, collapse = " + ")))
+covars_inc <- sub("^income$", "income4", covars)
+f_m3 <- list(
+  income  = as.formula(paste("fmd ~ lonely_m * income4 + support_m +",
+                             paste(setdiff(covars_inc, "income4"), collapse = " + "))),
+  support = update(f_m1, . ~ . + lonely_m:support_m),
+  age     = update(f_m1, . ~ . + age3 + lonely_m:age3))
+mod_var <- c(income = "income4", support = "support_m", age = "age3")
+# sensitivity-analysis variables, as in model.Rmd chunk `sensitivity`
+other5 <- state_tab$`_STATE`[!state_tab$all_versions]
+answered <- !is.na(eda$lonely) & !is.na(eda$support)
+dom19 <- (eda$sdoh_state | eda$state %in% other5) & answered
+eda$lonely_bin  <- factor(ifelse(eda$lonely_any, "Lonely", "Not lonely"), levels = c("Not lonely", "Lonely"))
+eda$support_bin <- factor(ifelse(eda$low_support, "Low", "High"), levels = c("High", "Low"))
+eda$so_cat <- fct_relevel(fct_collapse(eda$sex_orient,
+                                       "LGB/other" = c("Gay/lesbian", "Bisexual", "Something else")), "Straight")
+des$data <- eda
+so_dom <- dom & eda$state %in% c(15, 55)
+hh_dom <- dom & eda$hh_reliable
+f_bin <- as.formula(paste("fmd ~ lonely_bin + support_bin +", paste(covars, collapse = " + ")))
+# name, formula, domain, link, and the stored tables (table, label) whose ratios it produced
+sens_spec <- function(lab, f, d) list(lab, f, d, "poisson", list(c("sens", lab)))
+specs <- list(
+  list("M0", f_m0, cc_main, "poisson", list(c("apr", "M0 crude"))),
+  list("M0", f_m0, cc_main, "binomial", list(c("or", "M0 crude"))),
+  list("M1", f_m1, cc_main, "poisson", list(c("apr", "M1 adjusted"), c("sens", "Main (M1)"))),
+  list("M1", f_m1, cc_main, "binomial", list(c("or", "M1 adjusted"))),
+  list("M2", f_m2, cc_med, "poisson", list(c("apr", "M2 + possible mediators"))),
+  list("M2", f_m2, cc_med, "binomial", list(c("or", "M2 + possible mediators"))),
+  list("M1 on M2 sample", f_m1, cc_med, "poisson", list(c("apr", "M1 on M2 sample"))),
+  list("M1 x income", f_m3$income, cc_main, "poisson", list()),
+  list("M1 x income", f_m3$income, cc_main, "binomial", list()),
+  list("M1 x support", f_m3$support, cc_main, "poisson", list()),
+  list("M1 x support", f_m3$support, cc_main, "binomial", list()),
+  list("M1 x age", f_m3$age, cc_main, "poisson", list()),
+  list("M1 x age", f_m3$age, cc_main, "binomial", list()),
+  sens_spec("All 19 states", f_m1, dom19),
+  sens_spec("Without Georgia", f_m1, dom & eda$state != 13),
+  sens_spec("Without Guam, Puerto Rico", f_m1, dom & !eda$state %in% c(66, 72)),
+  sens_spec("Age as spline", update(f_m1, . ~ . - age_group + ns(age, df = 4)), dom),
+  sens_spec("MMWR binary exposures", f_bin, dom),
+  sens_spec("M1, without PA cell", f_m1, hh_dom & !is.na(eda$live_alone)),
+  sens_spec("M1 + living alone, without PA cell", update(f_m1, . ~ . + live_alone), hh_dom),
+  sens_spec("M1, HI + WI", f_m1, so_dom & !is.na(eda$so_cat)),
+  sens_spec("M1 + sexual orientation, HI + WI", update(f_m1, . ~ . + so_cat), so_dom))
+key_re <- "^lonely_m|^support_m|^lonely_bin|^support_bin|^live_alone|^so_cat"
+```
+
+```{r models-validate, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))))}
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+t_models <- system.time(model_cmp <- bind_rows(lapply(specs, function(s) {
+  mine <- svy_glm_fast(s[[2]], des, s[[3]], s[[4]])
+  fam <- if (s[[4]] == "poisson") quasipoisson() else quasibinomial()
+  ref  <- svyglm(s[[2]], design = subset(sd_full, mine$ok), family = fam)
+  # the same fit iterated to a much tighter convergence criterion
+  reft <- svyglm(s[[2]], design = subset(sd_full, mine$ok), family = fam,
+                 control = glm.control(epsilon = 1e-14, maxit = 100))
+  sc <- sqrt(outer(diag(mine$vcov), diag(mine$vcov))); nm <- names(mine$coef)
+  tibble(model = s[[1]], link = ifelse(s[[4]] == "poisson", "log", "logit"), n = mine$n,
+         p = length(mine$coef), dropped = sum(is.na(coef(mine$fit))),
+         same_terms = setequal(names(coef(ref)), nm),
+         coef = max(abs(coef(ref)[nm] - mine$coef)),
+         cov = max(abs(vcov(ref)[nm, nm] - mine$vcov) / sc),
+         cov_tight = max(abs(vcov(reft)[nm, nm] - mine$vcov) / sc),
+         targets = list(s[[5]]),
+         key = list({ k <- grep(key_re, names(coef(ref)), value = TRUE); k <- k[!grepl(":", k)]
+                      tibble(term = k, b = unname(coef(ref)[k]), se = unname(sqrt(diag(vcov(ref)))[k])) }))
+})))[["elapsed"]]
+rm(sd_full); invisible(gc())
+```
+
+```{r models-show}
+kable(model_cmp %>% select(-same_terms, -targets, -key) %>%
+        mutate(n = format(n, big.mark = ","), across(c(coef, cov, cov_tight), ~ sprintf("%.1e", .x))),
+      col.names = c("Model", "Link", "n", "Coefficients", "Aliased", "Max |coef diff|",
+                    "Max |cov diff| / SE_j SE_k", "Same, svyglm tight convergence"),
+      format = "latex", booktabs = TRUE,
+      caption = sprintf("Every model in the report: project estimator vs svyglm on the same domain of the full design (%.0f s)", t_models)) %>%
+  kable_styling(font_size = 8) %>% column_spec(1, width = "3.6cm")
+VAL$model_cmp <- model_cmp
+tight <- model_cmp %>% filter(dropped == 0)
+check("E1", "Estimator", sprintf("Coefficients and full covariance matrices of all %d model fits vs svyglm", nrow(model_cmp)),
+      all(model_cmp$same_terms) && all(model_cmp$coef < 1e-8) && all(model_cmp$cov < 1e-3) &&
+        all(tight$cov_tight < 1e-6),
+      sprintf("max |coef diff| %.0e; max scaled cov diff %.0e at default svyglm settings, %.0e at tight convergence (models without aliased terms)",
+              max(model_cmp$coef), max(model_cmp$cov), max(tight$cov_tight)))
+```
+
+"Aliased" counts coefficients that `glm()` leaves undetermined in the
+project estimator, which drops them; `svyglm()` drops them silently. The
+one aliased term occurs in the loneliness x age model: the main effect of
+the three age bands used for the interaction is a linear combination of the
+intercept and the six age-group indicators already in M1, so one of its two
+columns is redundant; the interaction terms are not affected. For this
+model the tight-convergence refit of `svyglm()` fails to recognise the
+redundant column and returns an unusable covariance matrix, so it is left
+out of the last column's comparison. Both
+return the same set of coefficients in every model (checked), so the
+comparison is on identical parameters.
+
+**Why the logistic covariances differ by up to about $10^{-4}$.** With
+default settings the scaled covariance differences are about $10^{-7}$ for
+the log link but up to about $10^{-4}$ for the logit link. When `svyglm()`
+is iterated to a much tighter convergence criterion, the differences fall
+to the last column of the table (at most
+`r sprintf("%.0e", max(tight$cov_tight[tight$link == "logit"]))` for the logit
+link). The remaining discrepancy
+at default settings is therefore a convergence artefact of the reference
+fit (its information matrix is taken from the last iteration's working
+weights, which still change between iterations under the logit link), not a
+difference between the two implementations. This confirms the explanation
+that `model.Rmd` gave as unverified.
+
+## Reported estimates: APRs, ORs and their confidence intervals
+
+Every adjusted prevalence ratio and odds ratio that the report prints
+(Tables of nested models, odds ratios and sensitivity analyses) is
+recomputed from the `svyglm()` fits of the previous section, as
+$\exp(\hat\beta)$ with the interval $\exp(\hat\beta \pm 1.96\,\widehat{SE})$,
+and compared with the stored values. The normal quantile 1.96 is the
+convention of the report; with
+`r format(nrow(distinct(dd, strata, psu)) - nrow(nh), big.mark = ",")` design
+degrees of freedom (PSUs minus strata) the $t$ quantile is the same to
+three decimals (`r sprintf("%.4f", qt(0.975, nrow(distinct(dd, strata, psu)) - nrow(nh)))`).
+
+```{r apr-or-ci}
+lab_term <- function(x) {
+  x <- sub("^lonely_m|^lonely_bin", "Lonely: ", sub("^support_m|^support_bin", "Support: ", x))
+  sub("^live_alone", "", sub("^so_cat", "", x))
+}
+ref_est <- bind_rows(lapply(seq_len(nrow(model_cmp)), function(i) {
+  k <- model_cmp$key[[i]]
+  bind_rows(lapply(model_cmp$targets[[i]], function(tg)
+    tibble(table = tg[1], label = tg[2], term = lab_term(k$term),
+           est_r = exp(k$b), lo_r = exp(k$b - 1.96 * k$se), hi_r = exp(k$b + 1.96 * k$se))))
+}))
+stored_est <- bind_rows(
+  r$apr_tab %>% transmute(table = "apr", label = model, term, est, lo, hi),
+  r$or_tab  %>% transmute(table = "or",  label = model, term, est, lo, hi),
+  r$sens    %>% transmute(table = "sens", label = analysis, term, est, lo, hi))
+est_cmp <- stored_est %>% inner_join(ref_est, by = c("table", "label", "term")) %>%
+  mutate(rel = pmax(abs(est / est_r - 1), abs(lo / lo_r - 1), abs(hi / hi_r - 1)))
+kable(est_cmp %>% group_by(table) %>%
+        summarise(`estimates compared` = n(), `max relative difference (estimate or CI limit)` = sprintf("%.1e", max(rel))) %>%
+        mutate(table = recode(table, apr = "APRs (nested models)", or = "Odds ratios", sens = "Sensitivity analyses")),
+      caption = "Reported ratios and 95% CIs vs svyglm")
+VAL$est_cmp <- est_cmp
+check("E9", "Estimator", "Every reported APR and OR with its 95% CI, recomputed from svyglm",
+      nrow(est_cmp) == nrow(stored_est) && max(est_cmp$rel) < 1e-4,
+      sprintf("%d of %d stored ratios matched; max relative difference %.0e", nrow(est_cmp),
+              nrow(stored_est), max(est_cmp$rel)))
+```
+
+The relative differences in the CI limits reflect the covariance
+differences of check E1 (largest for the logistic models), not a difference
+in the computation of the intervals.
+
+## Weighted prevalences
+
+The crude prevalences of FMD (overall and by exposure level) with their
+standard errors and CIs, the weighted distribution of the exposures, and
+every weighted percentage of the sample-description table are recomputed:
+the first with `svymean()`/`svyby()` on the main-model domain of the full
+design, the others as weighted proportions written directly.
+
+```{r prevalence}
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+sd_cc <- subset(sd_full, cc_main)
+prev_ref <- bind_rows(
+  { m <- svymean(~fmd, sd_cc); tibble(variable = "overall", level = "All", est = coef(m)[[1]], se = SE(m)[[1]]) },
+  { b <- svyby(~fmd, ~lonely_m, sd_cc, svymean); tibble(variable = "lonely_m", level = as.character(b$lonely_m), est = b$fmd, se = b$se) },
+  { b <- svyby(~fmd, ~support_m, sd_cc, svymean); tibble(variable = "support_m", level = as.character(b$support_m), est = b$fmd, se = b$se) })
+prev_cmp <- r$crude %>% inner_join(prev_ref, by = c("variable", "level"), suffix = c("", "_r")) %>%
+  mutate(d_est = abs(est - est_r), r_se = abs(se / se_r - 1),
+         d_ci = pmax(abs(lo - (est_r - 1.96 * se_r)), abs(hi - (est_r + 1.96 * se_r))))
+kable(prev_cmp %>% transmute(variable, level, `stored %` = sprintf("%.3f", 100 * est),
+                             `svymean %` = sprintf("%.3f", 100 * est_r),
+                             `rel. SE diff` = sprintf("%.1e", r_se), `max CI diff` = sprintf("%.1e", d_ci)),
+      caption = "Crude weighted prevalence of FMD: stored vs svymean/svyby")
+# weighted percentages of the exposure distribution and the description table
+dcc <- eda[cc_main, ]; wcc <- eda$weight[cc_main]
+wp <- function(v, g = NULL) {
+  grp <- if (is.null(g)) rep("All", nrow(dcc)) else as.character(dcc[[g]])
+  ok <- !is.na(dcc[[v]])
+  tot <- tapply(wcc[ok], grp[ok], sum)
+  s <- tapply(wcc[ok], list(grp[ok], as.character(dcc[[v]][ok])), sum)
+  as.data.frame(as.table(100 * s / as.vector(tot))) %>%
+    transmute(variable = v, group = as.character(Var1), level = as.character(Var2), pct_r = Freq) %>%
+    filter(!is.na(pct_r))
+}
+t1_vars <- unique(r$table1$variable)
+pct_ref <- bind_rows(lapply(t1_vars, function(v) bind_rows(wp(v), wp(v, "lonely_m"))),
+                     wp("lonely_m"), wp("support_m")) %>% distinct(variable, group, level, .keep_all = TRUE)
+pct_cmp <- bind_rows(r$table1, r$expo) %>% distinct(variable, level, group, .keep_all = TRUE) %>%
+  inner_join(pct_ref, by = c("variable", "group", "level")) %>% mutate(d = abs(pct - pct_r))
+VAL$prev_cmp <- prev_cmp; VAL$pct_cmp <- pct_cmp
+check("E10", "Estimator", "Crude FMD prevalences (estimate, SE, CI) and all weighted percentages",
+      max(prev_cmp$d_est) < 1e-12 && max(prev_cmp$r_se) < 1e-8 && max(prev_cmp$d_ci) < 1e-8 &&
+        nrow(pct_cmp) == nrow(distinct(bind_rows(r$table1, r$expo), variable, level, group)) && max(pct_cmp$d) < 1e-10,
+      sprintf("%d prevalences (max rel. SE diff %.0e); %d weighted percentages (max |diff| %.0e points)",
+              nrow(prev_cmp), max(prev_cmp$r_se), nrow(pct_cmp), max(pct_cmp$d)))
+```
+
+## Population attributable fractions: intervals
+
+Check E8 recomputed the PAF point estimates. Here the confidence intervals
+are recomputed by the independent route: influence functions of the
+coefficients from `svyglm(influence = TRUE)`, a numerical gradient of the
+counterfactual prevalence $P_0$, the influence of the observed prevalence
+$\hat P$ as a domain mean, and the joint design variance of
+$\log(P_0/\hat P)$ from `svyrecvar()`.
+
+```{r paf-ci, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))))}
+dat_cc <- sd_cc$variables; w_cc <- weights(sd_cc); W <- sum(w_cc)
+P_hat <- sum(w_cc * dat_cc$fmd) / W
+zP <- w_cc * (dat_cc$fmd - P_hat) / W
+paf_sets <- list(`Everyone rarely/never lonely` = list(lonely_m = "Rarely/Never"),
+                 `Everyone always/usually supported` = list(support_m = "Always/Usually"),
+                 Both = list(lonely_m = "Rarely/Never", support_m = "Always/Usually"))
+paf_ind <- bind_rows(lapply(c("poisson", "binomial"), function(fam) {
+  ref <- svyglm(f_m1, design = sd_cc, influence = TRUE,
+                family = if (fam == "poisson") quasipoisson() else quasibinomial())
+  b0 <- coef(ref); IF <- attr(ref, "influence")
+  IFf <- matrix(0, nrow(dat_cc), length(b0))
+  IFf[match(rownames(model.frame(ref)), rownames(dat_cc)), ] <- IF
+  tt <- delete.response(terms(ref))
+  bind_rows(lapply(names(paf_sets), function(k) {
+    nd <- dat_cc; for (v in names(paf_sets[[k]])) nd[[v]] <- factor(paf_sets[[k]][[v]], levels = levels(dat_cc[[v]]))
+    X <- model.matrix(tt, model.frame(tt, nd, xlev = ref$xlevels))[, names(b0)]
+    marg <- function(b) sum(w_cc * ref$family$linkinv(drop(X %*% b))) / W
+    P0 <- marg(b0)
+    gr <- sapply(seq_along(b0), function(q) { e <- replace(numeric(length(b0)), q, 1e-6)
+      (marg(b0 + e) - marg(b0 - e)) / 2e-6 })
+    z0 <- w_cc * (ref$family$linkinv(drop(X %*% b0)) - P0) / W + drop(IFf %*% gr)
+    zl <- z0 / P0 - zP / P_hat
+    se <- sqrt(svyrecvar(matrix(zl), sd_cc$cluster, sd_cc$strata, sd_cc$fpc, postStrata = sd_cc$postStrata)[1, 1])
+    l <- log(P0 / P_hat)
+    tibble(model = ifelse(fam == "poisson", "Poisson", "logistic"), scenario = k,
+           paf_r = 100 * (1 - P0 / P_hat), lo_r = 100 * (1 - exp(l + 1.96 * se)), hi_r = 100 * (1 - exp(l - 1.96 * se)))
+  }))
+}))
+```
+
+```{r paf-ci-show}
+paf_cmp <- r$paf_tab %>% inner_join(paf_ind, by = c("model", "scenario")) %>%
+  mutate(d = pmax(abs(paf - paf_r), abs(lo - lo_r), abs(hi - hi_r)))
+kable(paf_cmp %>% transmute(model, scenario, stored = sprintf("%.2f (%.2f-%.2f)", paf, lo, hi),
+                            independent = sprintf("%.2f (%.2f-%.2f)", paf_r, lo_r, hi_r),
+                            `max |diff|` = sprintf("%.1e", d)),
+      caption = "PAF (%) with 95% CI: stored vs independent route")
+VAL$paf_cmp <- paf_cmp
+check("E11", "Estimator", "PAF point estimates and 95% CIs, both working models, 3 scenarios",
+      nrow(paf_cmp) == 6 && max(paf_cmp$d) < 1e-3,
+      sprintf("max |difference| %.0e percentage points", max(paf_cmp$d)))
+```
+
+## Multiple imputation
+
+`model.Rmd` imputes with `mice` (chunk `mi-impute`) and pools with its own
+implementation of Rubin's rules (chunk `mi-analysis`). The imputed data sets
+are read from that chunk's knitr cache. Three things are checked:
+
+1. *The imputations.* Observed values are unchanged, no value is left
+   missing, imputed values lie within the observed range or levels, and the
+   number of imputations, iterations, methods and predictors are as the
+   report states.
+2. *The analysis of each imputed data set.* M1 and M2 are refitted on each
+   completed data set with `svyglm()` on a design rebuilt from the
+   completed full file.
+3. *The pooling.* The fits are combined with `mitools::MIcombine()`, an
+   independent implementation of Rubin's rules, and compared with the
+   stored pooled APRs and CIs.
+
+```{r mi-load}
+mi_cache <- list.files(here("analysis", "model_cache", "latex"), pattern = "^mi-impute_.*\\.rdb$", full.names = TRUE)
+stopifnot(length(mi_cache) == 1)
+mi_env <- new.env(); lazyLoad(sub("\\.rdb$", "", mi_cache), envir = mi_env)
+mi_dat <- mi_env$mi_dat; mi_completed <- mi_env$mi_completed; imp <- mi_env$imp
+mi_vars <- mi_env$mi_vars
+obs_ok <- all(sapply(mi_completed, function(cd) all(sapply(mi_vars, function(v) {
+  o <- !is.na(mi_dat[[v]]); identical(as.character(cd[[v]][o]), as.character(mi_dat[[v]][o])) }))))
+no_na <- all(sapply(mi_completed, function(cd) !anyNA(cd)))
+in_range <- all(sapply(mi_completed, function(cd) all(sapply(mi_vars, function(v) {
+  x <- cd[[v]]; o <- mi_dat[[v]][!is.na(mi_dat[[v]])]
+  if (is.factor(x)) all(x %in% levels(o)) else all(x >= min(o) & x <= max(o)) }))))
+pm <- imp$predictorMatrix
+pred_ok <- all(pm[mi_vars, c("fmd", "lonely_m", "support_m", "age", "sex", "state_f", "log_w")] == 1)
+meth_ok <- identical(unname(imp$method[c("income", "sleep_hours", "physical_days", "race", "employment",
+                                         "marital", "education", "depression", "exercise")]),
+                     c(rep("pmm", 3), rep("polyreg", 4), rep("logreg", 2)))
+mi_setup <- tibble(item = c("Imputations", "Iterations per chain", "Rows imputed over (domain with observed FMD)",
+                            "Observed values unchanged", "No missing values left", "Imputed values within observed range/levels",
+                            "Methods as documented", "FMD, exposures, age, sex, state, log weight used as predictors"),
+                   value = c(length(mi_completed), imp$iteration, format(nrow(mi_dat), big.mark = ","),
+                             obs_ok, no_na, in_range, meth_ok, pred_ok))
+kable(mi_setup, caption = "Checks of the imputed data sets")
+check("M1", "MI", "Imputed data sets: observed values kept, complete, in range, set-up as documented",
+      length(mi_completed) == 10 && obs_ok && no_na && in_range && meth_ok && pred_ok && nrow(mi_dat) == sum(dom_fmd),
+      sprintf("%d imputations of %s respondents", length(mi_completed), format(nrow(mi_dat), big.mark = ",")))
+```
+
+```{r mi-refit, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))), file.mtime(mi_cache))}
+inc_levels <- levels(eda$income)[1:11]
+idx_mi <- which(dom_fmd)
+f_m1_mi <- update(f_m1, . ~ . - income + income_mi)
+f_m2_mi <- update(f_m2, . ~ . - income + income_mi)
+mi_refit <- lapply(seq_along(mi_completed), function(i) {
+  e <- eda; ci <- mi_completed[[i]]
+  for (v in c("race", "education", "employment", "marital", "depression", "exercise")) e[[v]][idx_mi] <- ci[[v]]
+  e$income_mi <- factor(NA, levels = inc_levels); e$income_mi[idx_mi] <- inc_levels[ci$income]
+  e$sleep_group[idx_mi] <- cut(ci$sleep_hours, c(0, 5, 6, 8, 9, 24), labels = levels(eda$sleep_group))
+  e$phys_group[idx_mi] <- cut(ci$physical_days, c(-Inf, 0, 13, 30), labels = levels(eda$phys_group))
+  sdi <- subset(svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = e), dom_fmd)
+  lapply(list(M1 = f_m1_mi, M2 = f_m2_mi), function(f) {
+    ft <- svyglm(f, design = sdi, family = quasipoisson()); list(coef = coef(ft), vcov = vcov(ft)) })
+})
+```
+
+```{r mi-pool}
+library(mitools)
+mi_pool <- bind_rows(lapply(c("M1", "M2"), function(mod) {
+  comb <- MIcombine(lapply(mi_refit, function(x) x[[mod]]$coef), lapply(mi_refit, function(x) x[[mod]]$vcov))
+  k <- grep("^lonely_m|^support_m", names(comb$coefficients))
+  b <- comb$coefficients[k]; se <- sqrt(diag(comb$variance))[k]; q <- qt(0.975, comb$df[k])
+  tibble(model = paste0(mod, ", MI"), term = lab_term(names(b)), est_r = exp(b),
+         lo_r = exp(b - q * se), hi_r = exp(b + q * se), fmi_r = comb$missinfo[k])
+}))
+mi_cmp <- r$mi_cmp %>% inner_join(mi_pool, by = c("model", "term")) %>%
+  mutate(rel = pmax(abs(est / est_r - 1), abs(lo / lo_r - 1), abs(hi / hi_r - 1)))
+kable(mi_cmp %>% transmute(model, term, stored = ci, independent = sprintf("%.2f (%.2f-%.2f)", est_r, lo_r, hi_r),
+                           `max rel. diff` = sprintf("%.1e", rel)),
+      caption = "Pooled APRs (95% CI): stored vs svyglm on each imputed data set + MIcombine")
+VAL$mi_cmp <- mi_cmp
+check("M2", "MI", "Pooled APRs and CIs: svyglm per imputation + MIcombine vs stored",
+      nrow(mi_cmp) == 8 && max(mi_cmp$rel) < 1e-4,
+      sprintf("8 pooled APRs; max relative difference %.0e", max(mi_cmp$rel)))
+```
+
+## Discrimination: weighted AUC
+
+The report's weighted AUC uses a function `wauc()` that sorts the
+predicted values and counts, with the survey weights, the non-cases below
+each case (ties count one half). It is checked in three steps:
+
+1. against a brute-force evaluation over all case-non-case pairs on a
+   subsample with many tied scores;
+2. the in-sample AUCs of the five logistic models, recomputed with a
+   different algorithm (`findInterval` on the sorted non-case scores) and
+   coefficients from `glm()`;
+3. the 10-fold cross-validated AUCs and the delete-a-group jackknife CIs,
+   recomputed with the same random folds and groups (same seeds and
+   documented procedure) but with code written here.
+
+```{r auc-functions}
+wauc_proj <- eval(parse(text = {
+  L <- chunk_code(mod_lines, "auc"); i <- grep("^wauc <- function", L); L[i:(i + 4)] }))
+auc_ind <- function(s, y, w) {               # P(score_case > score_noncase) + 0.5 P(tie), weighted
+  s0 <- s[y == 0]; w0 <- w[y == 0]; s1 <- s[y == 1]; w1 <- w[y == 1]
+  u <- sort(unique(s0)); wu <- as.vector(rowsum(w0, match(s0, u), reorder = TRUE)); cw <- c(0, cumsum(wu))
+  below <- cw[findInterval(s1, u, left.open = TRUE) + 1]
+  tie <- ifelse(is.na(match(s1, u)), 0, wu[match(s1, u)])
+  sum(w1 * (below + tie / 2)) / (sum(w1) * sum(w0))
+}
+auc_brute <- function(s, y, w) {
+  i1 <- which(y == 1); i0 <- which(y == 0)
+  cmp <- outer(s[i1], s[i0], function(a, b) (a > b) + 0.5 * (a == b))
+  sum(outer(w[i1], w[i0]) * cmp) / (sum(w[i1]) * sum(w[i0]))
+}
+set.seed(1)
+ss <- sample(which(cc_main), 2000)
+s_test <- round(rnorm(2000) + eda$fmd[ss], 1)            # heavy ties
+a <- c(project = wauc_proj(s_test, eda$fmd[ss], eda$weight[ss]),
+       independent = auc_ind(s_test, eda$fmd[ss], eda$weight[ss]),
+       brute = auc_brute(s_test, eda$fmd[ss], eda$weight[ss]))
+a
+check("A1", "AUC", "Weighted AUC function equals brute force over all pairs (with ties)",
+      max(abs(a - a[["brute"]])) < 1e-12, sprintf("project %.6f, independent %.6f, brute force %.6f", a[1], a[2], a[3]))
+```
+
+```{r auc-recompute, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))))}
+f_cov  <- as.formula(paste("fmd ~", paste(covars, collapse = " + ")))
+f_med0 <- update(f_cov, paste(". ~ . +", paste(mediators, collapse = " + ")))
+auc_specs <- list(list(f_cov, cc_main), list(fmd ~ lonely_m + support_m, cc_main), list(f_m1, cc_main),
+                  list(f_med0, cc_med), list(f_m2, cc_med))
+fit_eta <- function(f, d, w, newd = d) {
+  d$.w <- w / mean(w)
+  g <- suppressWarnings(glm(f, data = d, weights = .w, family = quasibinomial()))
+  b <- coef(g); b[is.na(b)] <- 0
+  drop(model.matrix(delete.response(terms(g)), model.frame(delete.response(terms(g)), newd, xlev = g$xlevels)) %*% b)
+}
+# in-sample
+auc_in_r <- sapply(auc_specs, function(s) { d <- eda[s[[2]], ]; w <- d$weight
+  auc_ind(fit_eta(s[[1]], d, w), d$fmd, w) })
+# 10-fold cross-validation, folds as in model.Rmd: set.seed(625) then one draw over the main sample
+set.seed(625)
+fold_main <- sample(rep(1:10, length.out = sum(cc_main)))
+auc_cv_r <- sapply(auc_specs, function(s) {
+  d <- eda[s[[2]], ]; w <- d$weight; fo <- fold_main[match(which(s[[2]]), which(cc_main))]
+  eta <- numeric(nrow(d))
+  for (k in 1:10) { tr <- fo != k; eta[!tr] <- fit_eta(s[[1]], d[tr, ], w[tr], d[!tr, ]) }
+  auc_ind(eta, d$fmd, w) })
+# delete-a-group jackknife, groups as in model.Rmd (set.seed(625); PSUs in random order
+# within strata, dealt systematically into 100 groups)
+set.seed(625)
+psu14a <- unique(data.frame(strata = eda$strata, psu = eda$psu)[eda$sdoh_state, ])
+psu14a <- psu14a[order(psu14a$strata, runif(nrow(psu14a))), ]
+psu14a$group <- (seq_len(nrow(psu14a)) - 1) %% 100 + 1
+key_all <- paste(eda$strata, eda$psu)
+jk_auc <- sapply(1:100, function(g) {
+  a <- sapply(auc_specs, function(s) { d <- eda[s[[2]], ]
+    grp <- psu14a$group[match(key_all[s[[2]]], paste(psu14a$strata, psu14a$psu))]
+    w <- d$weight * ifelse(grp == g, 0, 100 / 99)
+    auc_ind(fit_eta(s[[1]], d, w), d$fmd, w) })
+  c(a, a[3] - a[1], a[5] - a[4]) })
+```
+
+```{r auc-compare}
+theta <- c(auc_in_r, auc_in_r[3] - auc_in_r[1], auc_in_r[5] - auc_in_r[4])
+se_jk <- sqrt(99 / 100 * rowSums((jk_auc - theta)^2))
+auc_cmp <- r$auc_tab %>% mutate(auc_r = theta, lo_r = theta - 1.96 * se_jk, hi_r = theta + 1.96 * se_jk,
+                                cv_r = c(auc_cv_r, auc_cv_r[3] - auc_cv_r[1], auc_cv_r[5] - auc_cv_r[4]))
+kable(auc_cmp %>% transmute(model, `stored (CI)` = sprintf("%.4f (%.4f-%.4f)", auc, lo, hi),
+                            `independent (CI)` = sprintf("%.4f (%.4f-%.4f)", auc_r, lo_r, hi_r),
+                            `CV stored` = sprintf("%.4f", auc_cv), `CV independent` = sprintf("%.4f", cv_r)),
+      caption = "Weighted AUC: stored vs recomputed")
+VAL$auc_cmp <- auc_cmp
+check("A2", "AUC", "In-sample AUCs of the five models and the two differences",
+      max(abs(auc_cmp$auc - auc_cmp$auc_r)) < 1e-8, sprintf("max |diff| %.0e", max(abs(auc_cmp$auc - auc_cmp$auc_r))))
+check("A3", "AUC", "Cross-validated AUCs (same folds)",
+      max(abs(auc_cmp$auc_cv - auc_cmp$cv_r)) < 1e-8, sprintf("max |diff| %.0e", max(abs(auc_cmp$auc_cv - auc_cmp$cv_r))))
+check("A4", "AUC", "Jackknife 95% CIs (same groups)",
+      max(abs(auc_cmp$lo - auc_cmp$lo_r), abs(auc_cmp$hi - auc_cmp$hi_r)) < 1e-6,
+      sprintf("max |diff| in CI limits %.0e", max(abs(auc_cmp$lo - auc_cmp$lo_r), abs(auc_cmp$hi - auc_cmp$hi_r))))
+```
+
+## Design-based covariance and the analytic gradient
+
+```{r lincov-gradient}
+m1 <- svy_glm_fast(f_m1, des, cc_main, "poisson")
+l1 <- svy_glm_fast(f_m1, des, cc_main, "binomial")
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+sd_cc <- subset(sd_full, cc_main)
+Zd <- m1$Z[cc_main, ]
+V_survey <- svyrecvar(Zd, sd_cc$cluster, sd_cc$strata, sd_cc$fpc, postStrata = sd_cc$postStrata)
+lc_diff <- max(abs(lin_cov(m1$Z, des) - V_survey)) / max(abs(V_survey))
+check("E2", "Estimator", "lin_cov equals survey::svyrecvar on the same influence matrix",
+      lc_diff < 1e-10, sprintf("max relative difference %.0e (M1 Poisson, 54 x 54)", lc_diff))
+
+# analytic gradient of a margin vs a central-difference gradient
+grad_cmp <- bind_rows(lapply(list(m1, l1), function(m) {
+  d <- des$data; sel <- m$ok; w <- des$w[sel]; W <- sum(w)
+  tt <- delete.response(terms(m$fit))
+  bind_rows(lapply(levels(eda$lonely_m), function(lv) {
+    nd <- d[sel, ]; nd$lonely_m <- factor(lv, levels = levels(d$lonely_m))
+    X <- model.matrix(tt, model.frame(tt, nd, xlev = m$fit$xlevels))[, names(m$coef)]
+    marg <- function(b) sum(w * m$fam$linkinv(drop(X %*% b))) / W
+    g_an <- colSums(X * (w * m$fam$mu.eta(drop(X %*% m$coef)))) / W
+    g_nu <- sapply(seq_along(m$coef), function(j) {
+      e <- replace(numeric(length(m$coef)), j, 1e-6); (marg(m$coef + e) - marg(m$coef - e)) / 2e-6 })
+    tibble(link = m$family, level = lv, max_rel = max(abs(g_an - g_nu)) / max(abs(g_an)))
+  }))
+}))
+kable(grad_cmp %>% mutate(max_rel = sprintf("%.1e", max_rel)),
+      caption = "Analytic vs numerical gradient of the loneliness margins (M1), max relative difference")
+check("E3", "Estimator", "Analytic margin gradient equals the numerical gradient",
+      all(grad_cmp$max_rel < 1e-6), sprintf("max relative difference %.0e over 6 gradients",
+                                             max(grad_cmp$max_rel)))
+```
+
+## Interaction models: within-group margins, additive tests and differences of differences
+
+The existing check (c2) covered the loneliness x support model. Here all
+three interaction models are recomputed with both links by an independent
+route that does not use the project's margin or variance functions:
+
+1. coefficients and their influence functions from
+   `svyglm(influence = TRUE)`;
+2. each within-group margin and its gradient by numerical differentiation;
+3. the design variance of all within-group differences **jointly** with
+   `svyrecvar()`;
+4. the additive Wald test and the differences of differences from that joint
+   covariance matrix.
+
+The results are compared with the values that `model.Rmd` stored and that
+the report prints (`em_tab`, `em_tab_logit`, `add_tests`,
+`add_tests_logit`, `dd_tab`).
+
+```{r em-independent, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))))}
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+sd_cc <- subset(sd_full, cc_main); dat_cc <- sd_cc$variables; w_cc <- weights(sd_cc)
+lv_l <- levels(eda$lonely_m)
+inc4 <- c("<$25k", "$25-50k", "$50-100k", "$100k+")
+em_ind <- function(k, fam) {
+  ref <- svyglm(f_m3[[k]], design = sd_cc, influence = TRUE,
+                family = if (fam == "poisson") quasipoisson() else quasibinomial())
+  b0 <- coef(ref); keep <- !is.na(b0); b0 <- b0[keep]
+  IFm <- attr(ref, "influence"); if (ncol(IFm) == length(keep)) IFm <- IFm[, keep]
+  IF <- matrix(0, nrow(dat_cc), length(b0))
+  IF[match(rownames(model.frame(ref)), rownames(dat_cc)), ] <- IFm
+  tt <- delete.response(terms(ref)); linkinv <- ref$family$linkinv
+  g <- dat_cc[[mod_var[k]]]
+  res <- lapply(levels(g), function(gl) {
+    sel <- g %in% gl; W <- sum(w_cc[sel])
+    Xl <- lapply(lv_l[c(1, 3)], function(l) {
+      nd <- dat_cc[sel, ]; nd$lonely_m <- factor(l, levels = lv_l)
+      model.matrix(tt, model.frame(tt, nd, xlev = ref$xlevels))[, names(b0)]
+    })
+    marg <- function(b, X) sum(w_cc[sel] * linkinv(drop(X %*% b))) / W
+    pm <- sapply(Xl, marg, b = b0)
+    z <- sapply(1:2, function(j) {
+      gr <- sapply(seq_along(b0), function(q) {
+        e <- replace(numeric(length(b0)), q, 1e-6); (marg(b0 + e, Xl[[j]]) - marg(b0 - e, Xl[[j]])) / 2e-6 })
+      zz <- numeric(nrow(dat_cc)); zz[sel] <- w_cc[sel] * (linkinv(drop(Xl[[j]] %*% b0)) - pm[j]) / W
+      zz + drop(IF %*% gr)
+    })
+    list(group = gl, pm_low = 100 * pm[1], pm_high = 100 * pm[2], diff = 100 * (pm[2] - pm[1]),
+         zdiff = 100 * (z[, 2] - z[, 1]), zlr = z[, 2] / pm[2] - z[, 1] / pm[1])
+  })
+  Zd <- sapply(res, `[[`, "zdiff"); Zr <- sapply(res, `[[`, "zlr")
+  V <- svyrecvar(cbind(Zd, Zr), sd_cc$cluster, sd_cc$strata, sd_cc$fpc, postStrata = sd_cc$postStrata)
+  G <- length(res); Vd <- V[1:G, 1:G]
+  tab <- tibble(modifier = k, link = fam, group = sapply(res, `[[`, "group"),
+                pm_low = sapply(res, `[[`, "pm_low"), pm_high = sapply(res, `[[`, "pm_high"),
+                diff = sapply(res, `[[`, "diff"), se_diff = sqrt(diag(Vd)),
+                se_lr = sqrt(diag(V)[G + 1:G]))
+  test_groups <- if (k == "income") match(inc4, tab$group) else seq_len(G)
+  th <- tab$diff[test_groups]; C <- cbind(-1, diag(length(th) - 1))
+  Vt <- Vd[test_groups, test_groups]; dl <- C %*% th
+  stat <- drop(t(dl) %*% solve(C %*% Vt %*% t(C)) %*% dl)
+  dd <- tibble(modifier = k, link = fam, group = tab$group[-1], dd = tab$diff[-1] - tab$diff[1],
+               se_dd = sqrt(diag(Vd)[-1] + Vd[1, 1] - 2 * Vd[-1, 1]))
+  list(tab = tab, test = tibble(modifier = k, link = fam, stat = stat, df = nrow(C)), dd = dd)
+}
+t_em <- system.time(em_res <- unlist(lapply(c("income", "support", "age"), function(k)
+  lapply(c("poisson", "binomial"), function(f) em_ind(k, f))), recursive = FALSE))[["elapsed"]]
+rm(sd_full, sd_cc, dat_cc); invisible(gc())
+```
+
+```{r em-compare}
+ind_tab <- bind_rows(lapply(em_res, `[[`, "tab"))
+stored <- bind_rows(r$em_tab %>% mutate(link = "poisson"), r$em_tab_logit %>% mutate(link = "binomial")) %>%
+  transmute(modifier, link, group, s_low = pm_low, s_high = pm_high, s_diff = diff_pp,
+            s_se_diff = (diff_hi - diff_lo) / (2 * 1.96), s_se_lr = log(ratio_hi / ratio_lo) / (2 * 1.96))
+em_cmp <- ind_tab %>% left_join(stored, by = c("modifier", "link", "group")) %>%
+  mutate(d_margin = pmax(abs(pm_low - s_low), abs(pm_high - s_high)), d_diff = abs(diff - s_diff),
+         r_se_diff = abs(se_diff / s_se_diff - 1), r_se_lr = abs(se_lr / s_se_lr - 1))
+em_sum <- em_cmp %>% group_by(modifier, link) %>%
+  summarise(groups = n(), `max |margin diff|, pp` = max(d_margin), `max |difference diff|, pp` = max(d_diff),
+            `max rel. SE diff (difference)` = max(r_se_diff), `max rel. SE diff (log ratio)` = max(r_se_lr),
+            .groups = "drop")
+kable(em_sum %>% mutate(across(4:7, ~ sprintf("%.1e", .x))),
+      caption = sprintf("Within-group margins and contrasts: independent route vs stored results (%.0f s)", t_em))
+
+ind_test <- bind_rows(lapply(em_res, `[[`, "test"))
+st_test <- bind_rows(r$add_tests %>% mutate(link = "poisson"), r$add_tests_logit %>% mutate(link = "binomial")) %>%
+  mutate(modifier = c("income", "support", "age")[match(substr(test, 1, 3), c("Inc", "Sup", "Age"))]) %>%
+  select(modifier, link, s_stat = stat, s_df = df, s_p = p)
+test_cmp <- ind_test %>% left_join(st_test, by = c("modifier", "link")) %>%
+  mutate(p = pchisq(stat, df, lower.tail = FALSE), rel = abs(stat / s_stat - 1))
+kable(test_cmp %>% transmute(modifier, link, `chi-sq (independent)` = sprintf("%.3f", stat),
+                             `chi-sq (stored)` = sprintf("%.3f", s_stat), df, `p (independent)` = sprintf("%.4f", p),
+                             `p (stored)` = sprintf("%.4f", s_p), `rel. diff` = sprintf("%.1e", rel)),
+      caption = "Additive-scale Wald tests: independent vs stored")
+
+ind_dd <- bind_rows(lapply(em_res, `[[`, "dd"))
+st_dd <- r$dd_tab %>% transmute(modifier, link = ifelse(model == "Poisson", "poisson", "binomial"), group,
+                                s_dd = dd, s_se = (dd_hi - dd_lo) / (2 * 1.96))
+dd_cmp <- ind_dd %>% left_join(st_dd, by = c("modifier", "link", "group")) %>%
+  mutate(d = abs(dd - s_dd), r = abs(se_dd / s_se - 1))
+VAL$em_cmp <- em_cmp; VAL$test_cmp <- test_cmp; VAL$dd_cmp <- dd_cmp
+check("E4", "Estimator", "Within-group margins, differences and SEs, all 3 interaction models x 2 links",
+      max(em_cmp$d_margin, em_cmp$d_diff) < 1e-8 && max(em_cmp$r_se_diff, em_cmp$r_se_lr) < 1e-4,
+      sprintf("%d groups; max |diff| %.0e pp; max rel. SE diff %.0e", nrow(em_cmp),
+              max(em_cmp$d_margin, em_cmp$d_diff), max(em_cmp$r_se_diff, em_cmp$r_se_lr)))
+check("E5", "Estimator", "Additive-scale Wald tests (income, support, age; both links)",
+      all(test_cmp$df == test_cmp$s_df) && max(test_cmp$rel) < 1e-4,
+      sprintf("max relative difference in chi-square %.0e", max(test_cmp$rel)))
+check("E6", "Estimator", "Differences of differences and their SEs",
+      max(dd_cmp$d) < 1e-8 && max(dd_cmp$r) < 1e-4,
+      sprintf("%d contrasts; max |diff| %.0e pp; max rel. SE diff %.0e", nrow(dd_cmp), max(dd_cmp$d), max(dd_cmp$r)))
+```
+
+## Derived quantities
+
+```{r derived-quantities}
+# E-value for a risk ratio above 1 (VanderWeele and Ding, 2017); all APRs here exceed 1
+ev <- function(rr) rr + sqrt(rr * (rr - 1))
+ev_cmp <- r$evalue_tab %>%
+  left_join(bind_rows(r$apr_tab %>% select(model, term, est, lo),
+                      r$sens %>% filter(analysis == "MMWR binary exposures") %>%
+                        transmute(model = "M1, CDC binary coding", term, est, lo)) %>%
+              rename(a_est = est, a_lo = lo), by = c("model", "term")) %>%
+  mutate(e_re = ev(est), e_ci_re = ev(lo))
+apr_match <- ev_cmp %>% filter(!is.na(a_est))
+check("E7", "Estimator", "E-values recomputed from the APRs",
+      all(ev_cmp$lo > 1) && max(abs(ev_cmp$e_point - ev_cmp$e_re)) < 1e-10 &&
+        max(abs(ev_cmp$e_ci - ev_cmp$e_ci_re)) < 1e-10 &&
+        max(abs(apr_match$est - apr_match$a_est), abs(apr_match$lo - apr_match$a_lo)) < 1e-12,
+      sprintf("%d E-values; the APRs of %d of them equal the reported APR table", nrow(ev_cmp), nrow(apr_match)))
+# PAF point estimates from svyglm predictions (logistic M1)
+sd_full <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = eda)
+ref_l1 <- svyglm(f_m1, design = subset(sd_full, cc_main), family = quasibinomial())
+dcc <- eda[cc_main, ]; wcc <- eda$weight[cc_main]
+P_obs <- sum(wcc * dcc$fmd) / sum(wcc)
+cf <- function(set) { nd <- dcc; for (v in names(set)) nd[[v]] <- factor(set[[v]], levels = levels(dcc[[v]]))
+  sum(wcc * predict(ref_l1, newdata = nd, type = "response")) / sum(wcc) }
+paf_re <- c(`Everyone rarely/never lonely` = 1 - cf(list(lonely_m = "Rarely/Never")) / P_obs,
+            `Everyone always/usually supported` = 1 - cf(list(support_m = "Always/Usually")) / P_obs,
+            Both = 1 - cf(list(lonely_m = "Rarely/Never", support_m = "Always/Usually")) / P_obs)
+paf_st <- r$paf_tab %>% filter(model == "logistic")
+paf_d <- max(abs(100 * paf_re[paf_st$scenario] - paf_st$paf))
+check("E8", "Estimator", "PAF point estimates (logistic M1) from svyglm predictions",
+      paf_d < 1e-6, sprintf("max |difference| %.0e percentage points", paf_d))
+rm(sd_full, ref_l1); invisible(gc())
+```
+
+# Synthetic-data tests
+
+**Why they are needed.** The real data cannot test three features of the
+code: (i) in 2025 every BRFSS respondent is a PSU, so the summation of
+influence values within a PSU in `lin_cov()` is never exercised; (ii) the
+real design has no strata of a size that make single-PSU handling decisive;
+(iii) agreement with `survey` shows that two implementations of the same
+formula agree, not that the resulting confidence intervals have the
+intended coverage. Two sets of tests address this.
+
+## Deterministic comparison with `survey` on a clustered design
+
+A synthetic sample has 9 strata with 1 to 6 PSUs each (one single-PSU
+stratum), 2 to 15 respondents per PSU, PSU identifiers that are not sorted,
+unequal weights, a domain that excludes 20% of respondents, and a variable
+`x2` that is collinear with another term inside the domain but not outside
+it, so that its coefficient is aliased in the domain fit.
+
+```{r synth-data}
+set.seed(2025)
+make_synth <- function() {
+  H <- 9; n_psu <- c(1, 2, 3, 4, 5, 6, 3, 2, 4)
+  psu <- bind_rows(lapply(seq_len(H), function(h) tibble(strata = h, j = seq_len(n_psu[h]))))
+  psu$psu <- sample(1e5, nrow(psu)); psu$size <- sample(2:15, nrow(psu), replace = TRUE)
+  psu$u <- rnorm(nrow(psu), 0, 0.4)
+  d <- psu[rep(seq_len(nrow(psu)), psu$size), ]
+  n <- nrow(d)
+  d$weight   <- exp(rnorm(n, 4, 0.6))
+  d$lonely_m <- factor(sample(c("Rarely/Never", "Sometimes", "Always/Usually"), n, TRUE, c(.6, .3, .1)),
+                       levels = c("Rarely/Never", "Sometimes", "Always/Usually"))
+  d$support_m <- factor(sample(c("Always/Usually", "Sometimes", "Rarely/Never"), n, TRUE, c(.7, .2, .1)),
+                        levels = c("Always/Usually", "Sometimes", "Rarely/Never"))
+  d$grp <- factor(sample(c("a", "b", "c"), n, TRUE))
+  d$dom <- runif(n) > 0.2
+  # x2 equals the indicator of grp "b" inside the domain (so it is aliased there)
+  # and is unrelated outside it
+  d$x2 <- ifelse(d$dom, as.numeric(d$grp == "b"), rbinom(n, 1, 0.5))
+  eta <- -2 + 0.5 * (d$lonely_m == "Sometimes") + 1.1 * (d$lonely_m == "Always/Usually") +
+    0.3 * (d$support_m != "Always/Usually") + 0.2 * (d$grp == "b")
+  d$fmd <- rbinom(n, 1, pmin(exp(eta + d$u), 0.95))
+  d[sample(n), ]                                # rows in random order
+}
+syn <- make_synth()
+c(respondents = nrow(syn), psus = n_distinct(paste(syn$strata, syn$psu)), strata = n_distinct(syn$strata))
+```
+
+```{r synth-compare}
+syn_des <- make_design(syn)
+syn_sd <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = syn)
+f_syn <- fmd ~ lonely_m + support_m + grp + x2 + lonely_m:grp
+syn_cmp <- bind_rows(lapply(c("poisson", "binomial"), function(fam) {
+  mine <- svy_glm_fast(f_syn, syn_des, syn$dom, fam)
+  sub <- subset(syn_sd, dom)
+  ref <- svyglm(f_syn, design = sub, influence = TRUE,
+                family = if (fam == "poisson") quasipoisson() else quasibinomial())
+  b <- coef(ref)[names(mine$coef)]; Vr <- vcov(ref)[names(mine$coef), names(mine$coef)]
+  # margins of lonely_m within each grp level: project functions vs svyrecvar on the
+  # project influence values recomputed from svyglm's influence functions
+  mg <- lapply(levels(syn$grp), function(gl) svy_margins(mine, syn_des, "lonely_m", levels(syn$lonely_m),
+                                                          sub = syn$grp == gl))
+  ct <- bind_rows(lapply(mg, margin_contrasts, des = syn_des))
+  # independent margins: survey predictions + numerical gradient + svyrecvar
+  dv <- sub$variables; wv <- weights(sub); keep <- !is.na(coef(ref)); b0 <- coef(ref)[keep]
+  IF <- attr(ref, "influence"); if (ncol(IF) == length(keep)) IF <- IF[, keep]
+  tt <- delete.response(terms(ref))
+  ind <- bind_rows(lapply(levels(syn$grp), function(gl) {
+    sel <- dv$grp == gl; W <- sum(wv[sel])
+    Xl <- lapply(levels(syn$lonely_m), function(l) { nd <- dv[sel, ]; nd$lonely_m <- factor(l, levels = levels(syn$lonely_m))
+      model.matrix(tt, model.frame(tt, nd, xlev = ref$xlevels))[, names(b0)] })
+    marg <- function(bb, X) sum(wv[sel] * ref$family$linkinv(drop(X %*% bb))) / W
+    pm <- sapply(Xl, marg, bb = b0)
+    Z <- sapply(seq_along(Xl), function(k) {
+      gr <- sapply(seq_along(b0), function(q) { e <- replace(numeric(length(b0)), q, 1e-6)
+        (marg(b0 + e, Xl[[k]]) - marg(b0 - e, Xl[[k]])) / 2e-6 })
+      zz <- numeric(nrow(dv)); zz[sel] <- wv[sel] * (ref$family$linkinv(drop(Xl[[k]] %*% b0)) - pm[k]) / W
+      zz + drop(IF %*% gr) })
+    V <- svyrecvar(cbind(Z[, 2] - Z[, 1], Z[, 3] - Z[, 1]), sub$cluster, sub$strata, sub$fpc,
+                   postStrata = sub$postStrata)
+    tibble(diff_pp = 100 * (pm[2:3] - pm[1]), se = 100 * sqrt(diag(V)))
+  }))
+  tibble(link = fam, aliased = sum(is.na(coef(mine$fit))), same_terms = setequal(names(coef(ref)), names(mine$coef)),
+         coef = max(abs(b - mine$coef)),
+         cov = max(abs(Vr - mine$vcov) / sqrt(outer(diag(mine$vcov), diag(mine$vcov)))),
+         margin_diff = max(abs(ct$diff_pp - ind$diff_pp)),
+         margin_se = max(abs((ct$diff_hi - ct$diff_lo) / (2 * 1.96) / ind$se - 1)))
+}))
+V_rand <- matrix(rnorm(nrow(syn) * 3), ncol = 3)
+lc_syn <- max(abs(lin_cov(V_rand, syn_des) -
+                  svyrecvar(V_rand, syn_sd$cluster, syn_sd$strata, syn_sd$fpc, postStrata = syn_sd$postStrata)))
+kable(syn_cmp %>% select(-same_terms) %>% mutate(across(coef:margin_se, ~ sprintf("%.1e", .x))),
+      caption = "Synthetic clustered design: project estimator vs survey")
+check("T1", "Synthetic", "lin_cov = svyrecvar with several respondents per PSU and a single-PSU stratum",
+      lc_syn < 1e-10, sprintf("max |difference| %.0e (random 3-column matrix)", lc_syn))
+check("T2", "Synthetic", "Coefficients, covariance, within-group margins and SEs vs survey (both links)",
+      all(syn_cmp$coef < 1e-8) && all(syn_cmp$cov < 1e-4) && all(syn_cmp$margin_diff < 1e-8) &&
+        all(syn_cmp$margin_se < 1e-4) && all(syn_cmp$aliased == 1) && all(syn_cmp$same_terms),
+      sprintf("max coef %.0e, cov %.0e, margin %.0e, SE %.0e; aliased column handled",
+              max(syn_cmp$coef), max(syn_cmp$cov), max(syn_cmp$margin_diff), max(syn_cmp$margin_se)))
+```
+
+## Singleton PSUs and domain boundaries
+
+The variance code has two rules that matter only at the edges of the
+design:
+
+* **Singleton PSUs.** A stratum with one PSU in the full design is centred
+  at the overall mean of the PSU totals instead of its own mean
+  (`survey.lonely.psu = "adjust"`, as in CDC's R example). The real design
+  has 94 such strata.
+* **Domain boundaries.** A domain is analysed within the full design:
+  respondents outside it contribute zero but keep their PSUs and strata.
+  Whether a stratum is "singleton" is therefore decided on the full design,
+  not on the domain (`survey`'s default,
+  `survey.adjust.domain.lonely = FALSE`).
+
+A small synthetic design is built so that every edge case occurs, with
+several respondents per PSU:
+
+| Stratum | PSUs | Domain membership |
+|:--|:--|:--|
+| h1 | 1 | all respondents (singleton stratum inside the domain) |
+| h2 | 3 | none (stratum entirely outside the domain) |
+| h3 | 2 | only the first PSU (singleton within the domain, not in the design) |
+| h4 | 4 | exactly one respondent |
+| h5 | 5 | about 70% of respondents |
+| h6 | 3 | respondents of the first two PSUs only (some PSUs of a stratum outside the domain) |
+| h7 | 1 | none (singleton stratum outside the domain) |
+
+The project functions are compared with `survey` and with a third,
+loop-based implementation of the variance formula written here.
+
+```{r edge-data}
+set.seed(77)
+psu_sizes <- list(h1 = 4, h2 = c(3, 4, 2), h3 = c(3, 3), h4 = c(2, 3, 2, 4), h5 = c(4, 3, 5, 2, 3),
+                  h6 = c(3, 4, 2), h7 = 3)
+edge <- bind_rows(lapply(names(psu_sizes), function(h) bind_rows(lapply(seq_along(psu_sizes[[h]]), function(j)
+  tibble(strata = h, psu = paste0(h, "_", j), j = j, k = seq_len(psu_sizes[[h]][j]))))))
+n_e <- nrow(edge)
+edge <- edge %>% mutate(weight = exp(rnorm(n_e, 3, 0.5)), x = rnorm(n_e), g = factor(sample(c("a", "b"), n_e, TRUE)),
+                        y = rnorm(n_e, 2 + x) + 3 * (strata == "h1"), fmd = rbinom(n_e, 1, 0.3),
+                        dom = case_when(strata == "h1" ~ TRUE, strata %in% c("h2", "h7") ~ FALSE,
+                                        strata == "h3" ~ j == 1, strata == "h4" ~ (j == 2 & k == 1),
+                                        strata == "h6" ~ j <= 2,
+                                        TRUE ~ runif(n_e) < 0.7))
+edge <- edge[sample(n_e), ]                                     # unsorted rows
+ed_des <- make_design(edge)
+ed_sd  <- svydesign(ids = ~psu, strata = ~strata, weights = ~weight, nest = TRUE, data = edge)
+# loop-based variance: PSU totals, stratum-mean (or, for singleton strata, overall-mean)
+# centring, n_h / (n_h - 1) scaling
+var_loop <- function(z, d) {
+  tot <- tapply(z, d$psu, sum); st <- tapply(d$strata, d$psu, `[`, 1)
+  grand <- mean(tot); v <- 0
+  for (h in unique(st)) { t_h <- tot[st == h]; n_h <- length(t_h)
+    v <- v + if (n_h == 1) (t_h - grand)^2 else n_h / (n_h - 1) * sum((t_h - mean(t_h))^2) }
+  unname(v)
+}
+c(respondents = n_e, PSUs = n_distinct(edge$psu), in_domain = sum(edge$dom))
+```
+
+```{r edge-tests}
+# (1) domain mean of y and of fmd, overall and within g
+dm_proj <- bind_rows(svy_mean_by(ed_des, "y", domain = edge$dom) %>% mutate(v = "y"),
+                     svy_mean_by(ed_des, "fmd", "g", domain = edge$dom) %>% mutate(v = "fmd"))
+dm_surv <- bind_rows({ m <- svymean(~y, subset(ed_sd, dom)); tibble(v = "y", est = coef(m)[[1]], se = SE(m)[[1]]) },
+                     { b <- svyby(~fmd, ~g, subset(ed_sd, dom), svymean); tibble(v = "fmd", est = b$fmd, se = b$se) })
+# influence of the overall domain mean, for the loop-based variance
+zy <- with(edge, ifelse(dom, weight * (y - dm_proj$est[1]), 0) / sum(weight[dom]))
+edge_cmp <- tibble(
+  test = c("Domain means: estimates", "Domain means: SEs", "Domain mean SE: loop-based formula",
+           "lin_cov vs svyrecvar (random 4-column matrix, zero outside domain)",
+           "GLM (log link): coefficients", "GLM (log link): covariance", "GLM (logit link): covariance"),
+  max_diff = c(max(abs(dm_proj$est - dm_surv$est)), max(abs(dm_proj$se / dm_surv$se - 1)),
+               abs(sqrt(var_loop(zy, edge)) / dm_proj$se[1] - 1),
+               { Zr <- matrix(rnorm(n_e * 4), ncol = 4) * edge$dom
+                 max(abs(lin_cov(Zr, ed_des) - svyrecvar(Zr, ed_sd$cluster, ed_sd$strata, ed_sd$fpc,
+                                                          postStrata = ed_sd$postStrata))) },
+               { a <- svy_glm_fast(fmd ~ x + g, ed_des, edge$dom, "poisson")
+                 b <- svyglm(fmd ~ x + g, subset(ed_sd, dom), family = quasipoisson()); max(abs(coef(b) - a$coef)) },
+               { a <- svy_glm_fast(fmd ~ x + g, ed_des, edge$dom, "poisson")
+                 b <- svyglm(fmd ~ x + g, subset(ed_sd, dom), family = quasipoisson(),
+                             control = glm.control(epsilon = 1e-14, maxit = 100))
+                 max(abs(vcov(b) - a$vcov) / sqrt(outer(diag(a$vcov), diag(a$vcov)))) },
+               { a <- svy_glm_fast(fmd ~ x + g, ed_des, edge$dom, "binomial")
+                 b <- svyglm(fmd ~ x + g, subset(ed_sd, dom), family = quasibinomial(),
+                             control = glm.control(epsilon = 1e-14, maxit = 100))
+                 max(abs(vcov(b) - a$vcov) / sqrt(outer(diag(a$vcov), diag(a$vcov)))) }))
+kable(edge_cmp %>% mutate(max_diff = sprintf("%.1e", max_diff)),
+      col.names = c("Comparison", "Max (relative) difference"),
+      caption = "Edge-case design: project functions vs survey and a loop-based formula")
+
+# (2) Are these tests sensitive? The same SE under other rules
+se_rule <- function(opt, domlonely = FALSE) {
+  old <- options(survey.lonely.psu = opt, survey.adjust.domain.lonely = domlonely); on.exit(options(old))
+  SE(svymean(~y, subset(ed_sd, dom)))[[1]]
+}
+alt <- tibble(rule = c("Project estimator", "survey: lonely.psu = \"adjust\" (default domain rule)",
+                       "survey: lonely.psu = \"average\"", "survey: lonely.psu = \"remove\"",
+                       "survey: \"adjust\" + adjust.domain.lonely = TRUE",
+                       "Design built on the domain only (data subset first)"),
+              se = c(dm_proj$se[1], se_rule("adjust"), se_rule("average"), se_rule("remove"),
+                     se_rule("adjust", TRUE),
+                     { d2 <- edge[edge$dom, ]; SE(svymean(~y, svydesign(ids = ~psu, strata = ~strata, weights = ~weight,
+                                                                      nest = TRUE, data = d2)))[[1]] }))
+kable(alt %>% mutate(rel = sprintf("%+.2e", se / se[1] - 1), se = sprintf("%.6f", se)),
+      col.names = c("Variance rule", "SE of the domain mean of y", "Relative difference from project"),
+      caption = "The same domain mean under different singleton and domain rules")
+VAL$edge <- list(cmp = edge_cmp, alt = alt)
+check("T4", "Synthetic", "Singleton strata and domain edges: means, SEs, lin_cov and GLMs vs survey and a loop-based formula",
+      all(edge_cmp$max_diff < 1e-6),
+      sprintf("7 comparisons; max difference %.0e", max(edge_cmp$max_diff)))
+check("T5", "Synthetic", "The edge-case test can detect a wrong rule (alternative rules give different SEs)",
+      abs(alt$se[1] / alt$se[2] - 1) < 1e-10 && all(abs(alt$se[3:6] / alt$se[1] - 1) > 1e-6),
+      sprintf("project SE %.4f; alternatives %s", alt$se[1], paste(sprintf("%.4f", alt$se[3:6]), collapse = ", ")))
+```
+
+The project estimator reproduces `survey` with the CDC-recommended rule
+and its default domain treatment, and the loop-based formula. Every
+alternative rule gives a different standard error (by at least $10^{-6}$
+relative, against agreement to about $10^{-15}$), so the test would have
+detected a different singleton or domain rule.
+
+Building the design on the domain only, a common mistake, changes the
+result here only through stratum h6, where two PSUs contain domain members
+and one does not. For a statistic whose influence values sum to zero (a
+mean or a regression coefficient), a stratum with exactly one PSU in the
+domain contributes the squared PSU total under either approach, and strata
+outside the domain contribute nothing. In the BRFSS every PSU is one
+respondent, so the two approaches would coincide; the analysis uses the
+domain approach regardless.
+
+## Coverage on repeated samples from a finite population
+
+A finite population of 80,000 people in 20 strata of 200 clusters each is
+generated once. Both the outcome (through a cluster random effect) and
+loneliness (through a cluster-level propensity) are correlated within
+clusters, so that the clustering affects the variance of the contrasts. The targets are the population (census) values of
+the log prevalence ratio for the highest loneliness level and of the
+standardized difference in prevalence, from the same Poisson working model
+fitted to the whole population. In each of 1,000 replicates, 8 clusters
+per stratum are drawn by simple random sampling (weights $200/8$), and the
+project estimator is applied. If the variance is right, the mean SE should
+match the standard deviation of the estimates across replicates and the
+95% CIs should cover the target in about 95% of replicates. For comparison
+the same SEs are computed treating each respondent as its own PSU, which
+ignores the clustering.
+
+```{r synth-coverage, cache = TRUE}
+set.seed(625)
+H <- 20; J <- 200; m <- 20
+popc <- expand.grid(j = seq_len(J), strata = seq_len(H)) %>%
+  mutate(psu = row_number(), u = rnorm(n(), 0, 0.5), sh = rnorm(H, 0, 0.3)[strata])
+pop <- popc[rep(seq_len(nrow(popc)), each = m), ]
+N <- nrow(pop)
+# loneliness is correlated within clusters (cluster-level propensity v)
+v <- rnorm(nrow(popc))[pop$psu]
+lat <- 0.8 * v + rnorm(N)
+pop$lonely_m <- cut(lat, quantile(lat, c(0, .6, .9, 1)), include.lowest = TRUE,
+                    labels = c("Rarely/Never", "Sometimes", "Always/Usually"))
+pop$x <- rnorm(N)
+pop$fmd <- rbinom(N, 1, pmin(exp(-2.2 + 0.4 * (pop$lonely_m == "Sometimes") + 0.9 * (pop$lonely_m == "Always/Usually") +
+                                   0.2 * pop$x + pop$u + pop$sh), 0.95))
+f_mc <- fmd ~ lonely_m + x
+census <- glm(f_mc, data = pop, family = quasipoisson())
+cen_margin <- function(fit, data) sapply(c("Rarely/Never", "Always/Usually"), function(l) {
+  nd <- data; nd$lonely_m <- factor(l, levels = levels(pop$lonely_m)); mean(predict(fit, nd, type = "response")) })
+truth <- c(beta = unname(coef(census)["lonely_mAlways/Usually"]), diff = unname(diff(cen_margin(census, pop))))
+n_per <- 8
+one_rep <- function(r) {
+  pick <- unlist(lapply(seq_len(H), function(h) sample(popc$psu[popc$strata == h], n_per)))
+  s <- pop[pop$psu %in% pick, ]; s$weight <- J / n_per
+  out <- c()
+  for (clust in c(TRUE, FALSE)) {
+    s$psu_id <- if (clust) s$psu else seq_len(nrow(s))
+    ds <- make_design(s, psu = "psu_id")
+    fit <- svy_glm_fast(f_mc, ds, rep(TRUE, nrow(s)), "poisson")
+    mg <- svy_margins(fit, ds, "lonely_m", c("Rarely/Never", "Always/Usually"))
+    ct <- margin_contrasts(mg, ds)
+    tag <- if (clust) "" else "_naive"
+    out[paste0("beta", tag)] <- fit$coef[["lonely_mAlways/Usually"]]
+    out[paste0("se_beta", tag)] <- sqrt(fit$vcov["lonely_mAlways/Usually", "lonely_mAlways/Usually"])
+    out[paste0("diff", tag)] <- ct$diff_pp / 100
+    out[paste0("se_diff", tag)] <- (ct$diff_hi - ct$diff_lo) / (2 * 1.96) / 100
+  }
+  out
+}
+t_mc <- system.time(mc <- t(sapply(seq_len(1000), one_rep)))[["elapsed"]]
+```
+
+```{r synth-coverage-show}
+cov_tab <- bind_rows(lapply(c("beta", "diff"), function(k) bind_rows(lapply(c("", "_naive"), function(tag) {
+  est <- mc[, paste0(k, tag)]; se <- mc[, paste0("se_", k, tag)]
+  tibble(quantity = ifelse(k == "beta", "log PR, always/usually", "standardized difference"),
+         variance = ifelse(tag == "", "design-based (clusters)", "ignoring clusters"),
+         bias = mean(est) - truth[[k]], sd_estimates = sd(est), mean_se = mean(se),
+         coverage = mean(abs(est - truth[[k]]) <= 1.96 * se))
+}))))
+kable(cov_tab %>% mutate(across(bias:mean_se, ~ sprintf("%.4f", .x)), coverage = sprintf("%.1f%%", 100 * coverage)),
+      caption = sprintf("1,000 replicate samples (%d respondents each; %.0f s)", n_per * H * m, t_mc))
+VAL$coverage <- cov_tab
+mc_se <- 100 * sqrt(0.95 * 0.05 / 1000)
+ok_cov <- cov_tab %>% filter(variance == "design-based (clusters)")
+check("T3", "Synthetic", "Design-based 95% CIs cover the census target; mean SE matches the SD",
+      all(abs(ok_cov$coverage - 0.95) < 3 * mc_se / 100) && all(abs(ok_cov$mean_se / ok_cov$sd_estimates - 1) < 0.1),
+      sprintf("coverage %s; SE/SD %s (Monte Carlo SE of coverage %.1f points)",
+              paste(sprintf("%.1f%%", 100 * ok_cov$coverage), collapse = ", "),
+              paste(sprintf("%.2f", ok_cov$mean_se / ok_cov$sd_estimates), collapse = ", "), mc_se))
+```
+
+The design-based intervals covered the census target in
+`r sprintf("%.1f%%", 100 * cov_tab$coverage[1])` (log PR) and
+`r sprintf("%.1f%%", 100 * cov_tab$coverage[3])` (standardized difference)
+of replicates, and their mean standard error was
+`r sprintf("%.2f", cov_tab$mean_se[1] / cov_tab$sd_estimates[1])` and
+`r sprintf("%.2f", cov_tab$mean_se[3] / cov_tab$sd_estimates[3])` times the
+standard deviation of the estimates. This slight overstatement is expected
+from the with-replacement approximation when clusters are drawn without
+replacement. Treating each respondent as its own PSU gave standard errors
+of `r sprintf("%.2f", cov_tab$mean_se[2] / cov_tab$sd_estimates[2])` and
+`r sprintf("%.2f", cov_tab$mean_se[4] / cov_tab$sd_estimates[4])` times the
+standard deviation and coverage of
+`r sprintf("%.1f%%", 100 * cov_tab$coverage[2])` and
+`r sprintf("%.1f%%", 100 * cov_tab$coverage[4])`. The summation of
+influence values within PSUs, which the real data never exercise, therefore
+works and matters when PSUs contain several correlated respondents.
+
+# Reproducibility
+
+## A clean R session
+
+The core results are recomputed in a **new R process** (`callr`), started
+from nothing: it reads the raw file, runs the project's data preparation
+and estimator code, refits M1 with both links, the standardized contrasts,
+the three interaction models with their additive tests, and the jackknife
+standard errors of the M1 coefficients (same seed, 100 groups). Nothing is
+taken from this session or from any knitr cache.
+
+```{r clean-session, cache = TRUE, cache.extra = list(tools::md5sum(c(here("analysis", "EDA.Rmd"), here("analysis", "model.Rmd"))))}
+t_clean <- system.time(clean <- callr::r(function(proj) {
+  setwd(proj)
+  suppressPackageStartupMessages({library(haven); library(dplyr); library(tidyr); library(survey)
+    library(here); library(knitr); library(forcats); library(splines)})
+  options(survey.lonely.psu = "adjust")
+  chunk_code <- function(L, labels) {
+    st <- grep("^```\\{r", L); en <- grep("^```\\s*$", L)
+    unlist(lapply(labels, function(lab) {
+      s <- st[grepl(paste0("^```\\{r[ ,]*", lab, "[ ,}]"), L[st])]; e <- min(en[en > s]); L[(s + 1):(e - 1)] }))
+  }
+  run <- function(code) eval(parse(text = code), envir = globalenv())
+  run(chunk_code(readLines("analysis/EDA.Rmd"), c("read", "select", "clean", "sdoh-reason", "sdoh-states", "recode", "svy-fast")))
+  ml <- readLines("analysis/model.Rmd")
+  run(chunk_code(ml, c("sample", "glm-fast")))
+  assign("f_m1", as.formula(paste("fmd ~ lonely_m + support_m +", paste(covars, collapse = " + "))), globalenv())
+  run(chunk_code(ml, "em-models"))
+  p1 <- svy_glm_fast(f_m1, des, cc_main, "poisson"); l1 <- svy_glm_fast(f_m1, des, cc_main, "binomial")
+  apr <- exp_tab(p1, "^lonely_m|^support_m")
+  ctl <- bind_rows(lapply(c("lonely_m", "support_m"), function(v)
+    margin_contrasts(svy_margins(l1, des, v, levels(eda[[v]])), des) %>% mutate(exposure = v)))
+  # jackknife of the M1 coefficients, following model.Rmd's documented procedure
+  set.seed(625)
+  psu14 <- unique(data.frame(strata = eda$strata, psu = eda$psu)[eda$sdoh_state, ])
+  psu14 <- psu14[order(psu14$strata, runif(nrow(psu14))), ]
+  psu14$group <- (seq_len(nrow(psu14)) - 1) %% 100 + 1
+  dj <- eda[cc_main, ]; grp <- psu14$group[match(paste(dj$strata, dj$psu), paste(psu14$strata, psu14$psu))]
+  X <- model.matrix(f_m1, model.frame(f_m1, dj)); q <- qr(X); X <- X[, sort(q$pivot[seq_len(q$rank)])]
+  jk <- sapply(c("poisson", "binomial"), function(fam) {
+    F <- if (fam == "poisson") quasipoisson() else quasibinomial()
+    th <- glm.fit(X, dj$fmd, weights = dj$weight / mean(dj$weight), family = F)$coefficients
+    reps <- sapply(1:100, function(r) { w <- dj$weight * ifelse(grp == r, 0, 100 / 99)
+      glm.fit(X, dj$fmd, weights = w / mean(w), family = F)$coefficients })
+    k <- c("lonely_mAlways/Usually", "support_mRarely/Never")
+    sqrt(99 / 100 * rowSums((reps[k, ] - th[k])^2)) })
+  list(apr = apr, ctl = ctl, add = add_tests, add_logit = add_tests_logit, jk = jk,
+       session = c(R = R.version.string, survey = as.character(packageVersion("survey"))))
+}, args = list(proj = here()), libpath = .libPaths()))[["elapsed"]]
+```
+
+```{r clean-compare}
+st_apr <- r$apr_tab %>% filter(model == "M1 adjusted")
+d_apr <- max(abs(clean$apr$est - st_apr$est[match(sub("^lonely_m", "Lonely: ", sub("^support_m", "Support: ", clean$apr$term)), st_apr$term)]))
+ctl_st <- r$contr_logit_tab %>% mutate(exposure = ifelse(exposure == "Loneliness", "lonely_m", "support_m"))
+d_ctl <- max(abs(clean$ctl$diff_pp - ctl_st$diff_pp[match(paste(clean$ctl$exposure, clean$ctl$level),
+                                                          paste(ctl_st$exposure, ctl_st$level))]),
+             abs(clean$ctl$diff_lo - ctl_st$diff_lo[match(paste(clean$ctl$exposure, clean$ctl$level),
+                                                          paste(ctl_st$exposure, ctl_st$level))]))
+d_add <- max(abs(clean$add$stat - r$add_tests$stat), abs(clean$add_logit$stat - r$add_tests_logit$stat))
+jk_st <- r$jk_tab$se_jackknife[match(c("Poisson M1: lonely always/usually, coefficient", "Poisson M1: support rarely/never, coefficient",
+                                       "logistic M1: lonely always/usually, coefficient", "logistic M1: support rarely/never, coefficient"),
+                                     r$jk_tab$statistic)]
+d_jk <- max(abs(as.vector(clean$jk) - jk_st))
+kable(tibble(Quantity = c("M1 APRs", "Logistic standardized differences and CI limits",
+                          "Additive-test chi-squares (6)", "Jackknife SEs of 4 M1 coefficients"),
+             `Max |difference| from stored` = sprintf("%.1e", c(d_apr, d_ctl, d_add, d_jk))),
+      caption = sprintf("Core results recomputed in a new R session (%.0f s)", t_clean))
+check("R1", "Reproducibility", "Core results recomputed in a clean R session equal the stored results",
+      max(d_apr, d_ctl, d_add, d_jk) < 1e-8,
+      sprintf("max |difference| %.0e (APRs, contrasts, additive tests, seeded jackknife)", max(d_apr, d_ctl, d_add, d_jk)))
+```
+
+## A complete re-run of the analysis without caches
+
+Before this version of the documents was produced, `model.Rmd` was rendered
+again in a new R session (`Rscript --vanilla`) after its knitr cache had
+been removed, so that every cached step (the validation of the margins,
+the jackknife, the imputations and their analysis, and the AUC replicates)
+was recomputed. The exported results of the previous run were kept as
+`analysis/results/model_results_before_rerun.rds` and are compared here,
+element by element, with the results of the new run.
+
+```{r rerun-compare}
+prev_file <- here("analysis", "results", "model_results_before_rerun.rds")
+timing <- c("created", "t_svy", "t_fast", "t_auc")
+if (file.exists(prev_file)) {
+  prev <- readRDS(prev_file)
+  els <- setdiff(union(names(prev), names(r)), timing)
+  rr <- tibble(element = els, identical = sapply(els, function(e) isTRUE(all.equal(prev[[e]], r[[e]], tolerance = 1e-10))))
+  kable(tibble(`elements compared` = nrow(rr), `equal (tolerance 1e-10)` = sum(rr$identical),
+               `differing` = paste(rr$element[!rr$identical], collapse = ", ")),
+        caption = "Exported results: previous run vs complete re-run without caches (timings excluded)")
+  check("R2", "Reproducibility", "Complete re-run without caches reproduces every exported result",
+        all(rr$identical), sprintf("%d of %d result objects equal; timings excluded", sum(rr$identical), nrow(rr)))
+  VAL$rerun <- rr
+}
+```
+
+## Software and code version
+
+```{r environment}
+pk <- c("survey", "mice", "mitools", "haven", "dplyr", "knitr", "rmarkdown", "callr")
+git_head <- tryCatch(system("git rev-parse --short HEAD", intern = TRUE), error = function(e) NA)
+git_dirty <- tryCatch(length(system("git status --porcelain", intern = TRUE)) > 0, error = function(e) NA)
+kable(tibble(item = c("R", paste("package", pk), "git commit", "uncommitted changes", "data SHA-256 (first 16)"),
+             value = c(R.version.string, sapply(pk, function(p) as.character(packageVersion(p))),
+                       git_head, git_dirty, prov$sha256[1])),
+      caption = "Software, code version and data used for this document")
+VAL$environment <- list(packages = sapply(pk, function(p) as.character(packageVersion(p))), git = git_head, dirty = git_dirty)
+```
+
+The knitr caches of `model.Rmd` are keyed to the EDA code, the estimator
+code and the model specification, so a change in any of them forces the
+cached steps to be recomputed. Random steps use fixed seeds: the jackknife
+groups and the cross-validation folds (`set.seed(625)`) and each imputation
+chain (`seed = 6250 + i`, set inside the parallel worker), so the
+imputations do not depend on how the workers are scheduled.
+
+# Summary
+
+```{r summary}
+chk <- bind_rows(VAL$checks)
+kable(chk %>% select(ID = id, Area = area, Check = check, Result = result),
+      caption = "All checks in this document", longtable = TRUE)
+kable(chk %>% select(ID = id, Detail = detail), caption = "Details", longtable = TRUE)
+VAL$created <- Sys.time()
+VAL$session <- c(R = R.version.string, survey = as.character(packageVersion("survey")))
+saveRDS(VAL, here("analysis", "results", "validation_results.rds"))
+stopifnot(all(chk$result == "pass"))
+```
+
+**What the checks establish.** The data file reproduces the official
+codebook frequencies for every value of every variable used; the analysis
+keeps exactly the codebook's valid codes; every derived variable and the
+outcome agree record by record with an independent recoding; the analysis
+population, the sample sizes and the FMD case counts can be re-derived from
+the raw file; the module states and the weight agree with CDC's module
+table; and the design variables are consistent with the CDC guidance. The
+project estimator agrees with the `survey` package for every model fit in
+the report, every reported ratio, CI and weighted prevalence is reproduced
+by an independent route, as are the attributable fractions, the
+multiple-imputation estimates and the AUCs, and with an independent computation for all within-group
+margins, additive tests and differences of differences, including the income
+and age interactions. On synthetic data it handles clustered PSUs,
+single-PSU strata and aliased columns, and its intervals have close to
+nominal coverage. The core results are reproduced in a clean R session, and
+a complete re-run without caches reproduces every exported result.
+
+**What they do not establish.** They concern the data and the software.
+They do not show that the models are correctly specified, that the
+associations are causal, or that the module respondents represent the
+populations of the 14 jurisdictions; these are addressed, as far as the
+data allow, by the sensitivity analyses and the discussion of the report.
